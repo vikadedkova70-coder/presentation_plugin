@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 data/*
 !data/.gitkeep
+addin-dist-prod/
+caddy-root.crt

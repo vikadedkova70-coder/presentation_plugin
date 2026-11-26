@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     drive_stub: bool = False
 
     max_upload_mb: int = 100
+    max_uncompressed_mb: int = 2048
     db_path: str = "slidoteka.db"
     cors_origins: str = "https://localhost:3000"
     admin_token: str | None = None
@@ -23,6 +24,10 @@ class Settings(BaseSettings):
     @property
     def max_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def max_uncompressed_bytes(self) -> int:
+        return self.max_uncompressed_mb * 1024 * 1024
 
     @property
     def origins(self) -> list[str]:
