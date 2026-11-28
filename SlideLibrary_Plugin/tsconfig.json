@@ -8,6 +8,7 @@
     "module": "node16",
     "moduleResolution": "node16",
     "noEmitOnError": true,
+    "skipLibCheck": true,
     "outDir": "lib",
     "resolveJsonModule": true,
     "sourceMap": true,
