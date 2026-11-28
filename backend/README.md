@@ -1,7 +1,8 @@
 # Slidoteka Export API (backend)
 
-FastAPI-сервис: принимает `.pptx` из плагина PowerPoint, проверяет, считает SHA-256,
-загружает в Google Drive (замена API Слайдотеки), пишет журнал в SQLite.
+FastAPI-сервис: принимает `.pptx` из плагина PowerPoint, проверяет и дедуплицирует его по
+отпечатку содержимого (также сохраняет исходный SHA-256), загружает в Google Drive и ведёт журнал
+и версии в SQLite.
 
 ## Быстрый старт (локально)
 ```bash
@@ -18,18 +19,31 @@ Swagger: http://localhost:8000/docs
 |---|---|---|
 | GET | `/health` | проверка живости |
 | POST | `/api/exports` | multipart: `title`*, `description`, `tags` (через запятую), `file`* (.pptx) |
-| GET | `/api/exports?limit=100` | журнал загрузок (заголовок `X-Admin-Token`, если задан `ADMIN_TOKEN`) |
+| POST | `/api/exports/batch` | multipart: повторяющиеся `files`, общие `description` и `tags`; до 10 файлов и `MAX_UPLOAD_MB` суммарно |
+| GET | `/api/exports?limit=100&offset=0&status=success` | страница журнала; требует `X-Admin-Token` |
+| POST | `/api/exports/{id}/versions` | загрузить следующую версию; требует `X-Admin-Token` |
+| GET | `/api/exports/{id}/versions` | список версий; требует `X-Admin-Token` |
+| POST | `/api/exports/{id}/versions/{version_id}/activate` | переключить активную версию без перезаписи Drive; требует `X-Admin-Token` |
+| POST | `/api/exports/{id}/retry` | повторить failed-загрузку с тем же отпечатком; требует `X-Admin-Token` |
 
-Ответ `201`: `{"id","title","status","sha256","drive_file_id","drive_url"}`
+Административные маршруты выключены с `503`, если не задан `ADMIN_TOKEN`. Токен нельзя помещать
+в клиентский плагин. Папки и permissions API не предоставляются: используется серверная папка
+`GOOGLE_DRIVE_FOLDER_ID`, пока не согласована безопасная пользовательская авторизация.
+
+Ответ `201` одиночной загрузки содержит `id`, `presentation_id`, `version_number`, `is_active`,
+`title`, `status`, `sha256`, `drive_file_id` и `drive_url`. Batch отвечает `201` при полном успехе
+или `207` с результатом каждого файла при частичных ошибках/дубликатах.
 
 | Код | Причина |
 |---|---|
 | 400 | пустой файл / не похож на PowerPoint |
-| 409 | дубликат по SHA-256; в `detail.drive_url` ссылка на существующий файл |
+| 409 | дубликат по отпечатку частей PPTX (старые записи проверяются по SHA-256); в `detail.drive_url` ссылка на существующий файл |
 | 413 | файл больше `MAX_UPLOAD_MB` |
 | 415 | не `.pptx` или неверный MIME |
 | 422 | не заполнено название |
 | 502 | ошибка Google Drive |
+
+Полный контракт и примеры: `../docs/api-contract.md`; OpenAPI доступен в `/docs` и `/openapi.json`.
 
 ## Google Drive
 1. Google Cloud → проект → включить Drive API → Service Account → JSON-ключ.
