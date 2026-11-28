@@ -1,6 +1,4 @@
-# Запуск НА СЕРВЕРЕ (домен + автоматический HTTPS).
-#   docker compose up -d --build
-# Для запуска на своём компьютере используйте docker-compose.local.yml
+
 services:
   api:
     build: .
@@ -17,13 +15,10 @@ services:
     image: caddy:2
     restart: unless-stopped
     ports:
-      - "80:80"      # нужен Caddy для выпуска сертификата и редиректа на https
       - "443:443"
-    environment:
-      DOMAIN: ${DOMAIN:?Задайте DOMAIN в файле .env}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ${ADDIN_DIR:-./addin-dist}:/srv/addin:ro   # собранный плагин
+      - ./Caddyfile.local:/etc/caddy/Caddyfile:ro
+      - ./addin-dist:/srv/addin:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

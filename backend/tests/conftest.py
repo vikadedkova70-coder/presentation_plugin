@@ -6,9 +6,8 @@ import zipfile
 _dir = tempfile.mkdtemp()
 os.environ["DB_PATH"] = os.path.join(_dir, "test.db")
 os.environ["MAX_UPLOAD_MB"] = "1"
-os.environ["MAX_UNCOMPRESSED_MB"] = "5"
 os.environ["DRIVE_STUB"] = "true"
-os.environ["ADMIN_TOKEN"] = "test-admin-token"
+os.environ["ADMIN_TOKEN"] = ""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,32 +20,13 @@ class FakeDrive:
     def __init__(self):
         self.fail = False
         self.calls = 0
-        self.folder_ids = []
-        self.permissions = {}
 
-    async def upload(self, path, name, description, mime, folder_id=None):
+    async def upload(self, path, name, description, mime):
         self.calls += 1
-        self.folder_ids.append(folder_id)
-        assert path.exists()
+        assert path.exists()  # файл существует на момент загрузки
         if self.fail:
             raise DriveError("boom")
         return {"id": f"id{self.calls}", "webViewLink": f"https://drive.example/{self.calls}"}
-
-    async def list_folders(self):
-        return [{"id": "folder-1", "name": "Presentations"}]
-
-    async def list_permissions(self, file_id):
-        return list(self.permissions.get(file_id, []))
-
-    async def create_permission(self, file_id, permission):
-        item = {"id": f"permission-{len(self.permissions.get(file_id, [])) + 1}", **permission}
-        self.permissions.setdefault(file_id, []).append(item)
-        return item
-
-    async def delete_permission(self, file_id, permission_id):
-        self.permissions[file_id] = [
-            item for item in self.permissions.get(file_id, []) if item["id"] != permission_id
-        ]
 
 
 @pytest.fixture()
@@ -59,7 +39,7 @@ def fake_drive():
 
 @pytest.fixture()
 def client(fake_drive):
-    with TestClient(app, headers={"X-Admin-Token": "test-admin-token"}) as c:
+    with TestClient(app) as c:
         yield c
 
 
@@ -69,30 +49,4 @@ def make_pptx(marker: str = "a", extra_bytes: int = 0) -> bytes:
         z.writestr("ppt/presentation.xml", f"<p>{marker}</p>")
         if extra_bytes:
             z.writestr("ppt/media/big.bin", os.urandom(extra_bytes))
-    return buf.getvalue()
-
-
-def make_realistic_pptx(
-    slide_text: str = "A",
-    core: str = "v1",
-    date_time: tuple = (2026, 1, 1, 0, 0, 0),
-    compression: int = zipfile.ZIP_DEFLATED,
-    reverse: bool = False,
-) -> bytes:
-    """Имитация того, как PowerPoint пересобирает один и тот же файл:
-    меняются docProps, время записей ZIP, сжатие и порядок частей."""
-    parts = [
-        ("[Content_Types].xml", "<Types/>"),
-        ("ppt/presentation.xml", "<p/>"),
-        ("ppt/slides/slide1.xml", f"<s>{slide_text}</s>"),
-        ("docProps/core.xml", f"<core>{core}</core>"),
-    ]
-    if reverse:
-        parts.reverse()
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        for name, data in parts:
-            zi = zipfile.ZipInfo(name, date_time=date_time)
-            zi.compress_type = compression
-            z.writestr(zi, data)
     return buf.getvalue()
