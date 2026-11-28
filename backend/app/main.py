@@ -1,22 +1,134 @@
 import hashlib
+import hmac
 import re
 import sqlite3
 import zipfile
+import zlib
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Literal
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from . import db
 from .config import Settings, get_settings
+from .dedup import ContentTooLargeError, KeyedLock, content_fingerprint
 from .drive import Drive, DriveClient, DriveError, StubDrive
 
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 ALLOWED_MIME = {PPTX_MIME, "application/octet-stream"}  # браузеры/Office иногда шлют octet-stream
 CHUNK = 1024 * 1024
+MAX_BATCH_FILES = 10
+_fingerprint_lock = KeyedLock()
+ADMIN_RESPONSES = {
+    401: {"description": "Отсутствует или неверен X-Admin-Token"},
+    503: {"description": "Административный API отключён: ADMIN_TOKEN не настроен"},
+}
+
+
+@dataclass(frozen=True)
+class PreparedUpload:
+    path: Path
+    filename: str
+    sha256: str
+    fingerprint: str
+    size: int
+
+
+class ExportResponse(BaseModel):
+    id: int
+    presentation_id: int
+    version_number: int
+    is_active: bool
+    title: str
+    status: Literal["success"]
+    sha256: str
+    drive_file_id: str
+    drive_url: str
+
+
+class BatchItemResponse(BaseModel):
+    index: int
+    filename: str
+    status: Literal["success", "duplicate", "failed"]
+    code: int | None = None
+    error: str | None = None
+    drive_url: str | None = None
+    id: int | None = None
+    presentation_id: int | None = None
+    version_number: int | None = None
+    is_active: bool | None = None
+    title: str | None = None
+    sha256: str | None = None
+    drive_file_id: str | None = None
+
+
+class BatchResponse(BaseModel):
+    results: list[BatchItemResponse]
+    total: int
+    succeeded: int
+    duplicates: int
+    failed: int
+
+
+class VersionResponse(BaseModel):
+    id: int
+    presentation_id: int
+    version_number: int
+    title: str
+    filename: str | None
+    status: Literal["pending", "success", "failed"]
+    is_active: bool
+    sha256: str
+    size_bytes: int | None
+    drive_file_id: str | None
+    drive_url: str | None
+    error: str | None
+    retry_count: int
+    created_at: str
+
+
+class VersionsResponse(BaseModel):
+    presentation_id: int
+    versions: list[VersionResponse]
+
+
+class ActivateVersionResponse(BaseModel):
+    presentation_id: int
+    active_version_id: int
+    drive_file_id: str
+    drive_url: str
+
+
+class HistoryItemResponse(BaseModel):
+    id: int
+    title: str
+    description: str | None
+    tags: str | None
+    filename: str | None
+    sha256: str
+    size_bytes: int | None
+    status: Literal["pending", "success", "failed"]
+    presentation_id: int
+    version_number: int
+    is_active: bool
+    retry_count: int
+    drive_url: str | None
+    error: str | None
+    created_at: str
+
+
+class HistoryResponse(BaseModel):
+    items: list[HistoryItemResponse]
+    total: int
+    limit: int
+    offset: int
 
 
 @lru_cache
@@ -55,52 +167,26 @@ def _is_valid_pptx(path: Path) -> bool:
         return False
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-
-@app.get("/api/exports")
-def list_exports(
-    limit: int = 100,
-    x_admin_token: str | None = Header(default=None),
-    s: Settings = Depends(get_settings),
-):
-    """Журнал загрузок для страницы администратора."""
-    if s.admin_token and x_admin_token != s.admin_token:
+def _require_admin(token: str | None, s: Settings) -> None:
+    if not s.admin_token:
+        raise HTTPException(503, "Административный API отключён: задайте ADMIN_TOKEN")
+    if not token or not hmac.compare_digest(token.encode("utf-8"), s.admin_token.encode("utf-8")):
         raise HTTPException(401, "Нужен заголовок X-Admin-Token")
-    return db.list_exports(s.db_path, max(1, min(limit, 500)))
 
 
-@app.post("/api/exports", status_code=201)
-async def create_export(
-    request: Request,
-    title: str = Form(..., min_length=1, max_length=255),
-    description: str = Form("", max_length=2000),
-    tags: str = Form("", max_length=500),
-    file: UploadFile = File(...),
-    s: Settings = Depends(get_settings),
-    drive: Drive = Depends(get_drive),
-):
-    # 1. дешёвые проверки до чтения тела
-    try:
-        cl = int(request.headers.get("content-length", "0"))
-    except ValueError:
-        cl = 0
-    if cl > s.max_bytes + 64 * 1024:
-        raise HTTPException(413, f"Файл больше {s.max_upload_mb} МБ")
+def _normalize_tags(tags: str) -> str:
+    return ",".join(list(dict.fromkeys(t.strip() for t in tags.split(",") if t.strip()))[:20])
 
-    filename = file.filename or ""
-    if not filename.lower().endswith(".pptx"):
-        raise HTTPException(415, "Допустимы только файлы .pptx")
-    if (file.content_type or "") not in ALLOWED_MIME:
-        raise HTTPException(415, f"Неподдерживаемый тип: {file.content_type}")
 
-    tags_str = ",".join(list(dict.fromkeys(t.strip() for t in tags.split(",") if t.strip()))[:20])
-
+async def _prepare_upload(file: UploadFile, s: Settings) -> PreparedUpload:
     tmp_path: Path | None = None
     try:
-        # 2. потоковая запись + SHA-256 + контроль размера
+        filename = file.filename or ""
+        if not filename.lower().endswith(".pptx"):
+            raise HTTPException(415, "Допустимы только файлы .pptx")
+        if (file.content_type or "") not in ALLOWED_MIME:
+            raise HTTPException(415, f"Неподдерживаемый тип: {file.content_type}")
+
         sha = hashlib.sha256()
         size = 0
         with NamedTemporaryFile(delete=False, suffix=".pptx") as tmp:
@@ -113,50 +199,428 @@ async def create_export(
                 tmp.write(chunk)
         if size == 0:
             raise HTTPException(400, "Пустой файл")
-        digest = sha.hexdigest()
-
-        # 3. проверка содержимого
         if not _is_valid_pptx(tmp_path):
             raise HTTPException(400, "Файл повреждён или не является презентацией PowerPoint")
 
-        # 4. дубликаты
-        dup = db.find_success_by_hash(s.db_path, digest)
+        try:
+            fingerprint = content_fingerprint(tmp_path, s.max_bytes)
+        except ContentTooLargeError as e:
+            raise HTTPException(413, "Распакованный файл слишком большой") from e
+        except (OSError, EOFError, zipfile.BadZipFile, RuntimeError, zlib.error) as e:
+            raise HTTPException(400, "Файл повреждён или не является презентацией PowerPoint") from e
+
+        return PreparedUpload(tmp_path, filename, sha.hexdigest(), fingerprint, size)
+    except Exception:
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+
+
+def _error_detail(error: HTTPException) -> str:
+    if isinstance(error.detail, str):
+        return error.detail
+    return str(error.detail)
+
+
+async def _store_prepared(
+    prepared: PreparedUpload,
+    *,
+    title: str,
+    description: str,
+    tags: str,
+    s: Settings,
+    drive: Drive,
+    presentation_id: int | None = None,
+    retry_export_id: int | None = None,
+    retry_original_sha256: str | None = None,
+) -> dict:
+    async with _fingerprint_lock.hold(prepared.fingerprint):
+        dup = db.find_success_by_fingerprint(s.db_path, prepared.fingerprint)
+        if dup is None:
+            dup = db.find_success_by_hash(s.db_path, prepared.sha256)
         if dup:
             raise HTTPException(
                 409,
-                detail={"message": "Такая презентация уже загружена", "drive_url": dup["drive_url"]},
+                detail={
+                    "message": "Такая презентация уже загружена",
+                    "drive_url": dup["drive_url"],
+                },
             )
 
-        # 5. журнал: pending
-        rec_id = db.create_pending(
-            s.db_path, title=title, description=description, tags=tags_str,
-            filename=filename, sha256=digest, size=size,
-        )
+        if retry_export_id is None:
+            rec_id = db.create_pending(
+                s.db_path,
+                title=title,
+                description=description,
+                tags=tags,
+                filename=prepared.filename,
+                sha256=prepared.sha256,
+                content_fingerprint=prepared.fingerprint,
+                size=prepared.size,
+                presentation_id=presentation_id,
+            )
+        else:
+            if retry_original_sha256 is None:
+                raise ValueError("Original SHA-256 is required for a retry")
+            if not db.prepare_retry(
+                s.db_path,
+                retry_export_id,
+                sha256=prepared.sha256,
+                original_sha256=retry_original_sha256,
+                content_fingerprint=prepared.fingerprint,
+                size=prepared.size,
+            ):
+                raise HTTPException(409, "Запись уже обрабатывается или отпечаток файла изменился")
+            rec_id = retry_export_id
 
-        # 6. загрузка в Drive
-        drive_description = f"{description}\n\nТеги: {tags_str}".strip()
         try:
-            info = await drive.upload(tmp_path, _safe_name(title), drive_description, PPTX_MIME)
+            info = await drive.upload(
+                prepared.path,
+                _safe_name(title),
+                f"{description}\n\nТеги: {tags}".strip(),
+                PPTX_MIME,
+                app_properties={"backend_export_id": str(rec_id)},
+            )
         except DriveError as e:
             db.mark_failed(s.db_path, rec_id, str(e))
             raise HTTPException(502, "Не удалось сохранить файл в Google Drive") from e
 
         try:
             db.mark_success(s.db_path, rec_id, info["id"], info["webViewLink"])
-        except sqlite3.IntegrityError:  # параллельная загрузка того же файла
+        except sqlite3.IntegrityError as e:
             db.mark_failed(s.db_path, rec_id, "duplicate (race)")
-            raise HTTPException(409, "Такая презентация уже загружена")
+            dup = db.find_success_by_fingerprint(s.db_path, prepared.fingerprint)
+            if dup is None:
+                dup = db.find_success_by_hash(s.db_path, prepared.sha256)
+            if dup:
+                raise HTTPException(
+                    409,
+                    detail={
+                        "message": "Такая презентация уже загружена",
+                        "drive_url": dup["drive_url"],
+                    },
+                ) from e
+            raise
 
+        record = db.get_export(s.db_path, rec_id)
         return {
             "id": rec_id,
+            "presentation_id": record["presentation_id"],
+            "version_number": record["version_number"],
+            "is_active": bool(record["is_active"]),
             "title": title,
             "status": "success",
-            "sha256": digest,
+            "sha256": prepared.sha256,
             "drive_file_id": info["id"],
             "drive_url": info["webViewLink"],
         }
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/exports", response_model=HistoryResponse, responses=ADMIN_RESPONSES)
+def list_exports(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    status: Literal["pending", "success", "failed"] | None = None,
+    x_admin_token: str | None = Header(default=None),
+    s: Settings = Depends(get_settings),
+):
+    """Журнал загрузок для страницы администратора."""
+    _require_admin(x_admin_token, s)
+    return db.list_exports(s.db_path, limit, offset, status)
+
+
+@app.post(
+    "/api/exports",
+    status_code=201,
+    response_model=ExportResponse,
+    responses={
+        400: {"description": "Пустой или повреждённый PPTX"},
+        409: {"description": "Дубликат; detail содержит drive_url"},
+        413: {"description": "Превышен лимит размера"},
+        415: {"description": "Неверное расширение или MIME"},
+        502: {"description": "Ошибка Google Drive"},
+    },
+)
+async def create_export(
+    request: Request,
+    title: str = Form(..., min_length=1, max_length=255),
+    description: str = Form("", max_length=2000),
+    tags: str = Form("", max_length=500),
+    file: UploadFile = File(...),
+    s: Settings = Depends(get_settings),
+    drive: Drive = Depends(get_drive),
+):
+    try:
+        cl = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        cl = 0
+    if cl > s.max_bytes + 64 * 1024:
+        raise HTTPException(413, f"Файл больше {s.max_upload_mb} МБ")
+
+    prepared = await _prepare_upload(file, s)
+    try:
+        return await _store_prepared(
+            prepared,
+            title=title,
+            description=description,
+            tags=_normalize_tags(tags),
+            s=s,
+            drive=drive,
+        )
     finally:
-        # 7. временный файл удаляется при любом исходе
-        await file.close()
-        if tmp_path:
-            tmp_path.unlink(missing_ok=True)
+        prepared.path.unlink(missing_ok=True)
+
+
+@app.post(
+    "/api/exports/batch",
+    status_code=201,
+    response_model=BatchResponse,
+    responses={
+        207: {
+            "model": BatchResponse,
+            "description": "Пакет обработан, но часть файлов завершилась ошибкой или дубликатом",
+        },
+        400: {"description": "Пустой пакет"},
+        413: {"description": "Превышен лимит количества файлов или общего размера"},
+    },
+)
+async def create_exports_batch(
+    request: Request,
+    files: list[UploadFile] = File(default=[]),
+    description: str = Form("", max_length=2000),
+    tags: str = Form("", max_length=500),
+    s: Settings = Depends(get_settings),
+    drive: Drive = Depends(get_drive),
+):
+    if not files:
+        raise HTTPException(400, "Пакет файлов пуст")
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(413, f"За один запрос можно загрузить не более {MAX_BATCH_FILES} файлов")
+    try:
+        cl = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        cl = 0
+    if cl > s.max_bytes + 64 * 1024:
+        raise HTTPException(413, f"Суммарный размер пакета больше {s.max_upload_mb} МБ")
+    if all(file.size is not None for file in files) and sum(file.size or 0 for file in files) > s.max_bytes:
+        raise HTTPException(413, f"Суммарный размер пакета больше {s.max_upload_mb} МБ")
+
+    tags_value = _normalize_tags(tags)
+    results: list[dict] = []
+    prepared_items: list[tuple[int, PreparedUpload]] = []
+    try:
+        for index, file in enumerate(files):
+            try:
+                prepared = await _prepare_upload(file, s)
+            except HTTPException as e:
+                results.append(
+                    {
+                        "index": index,
+                        "filename": file.filename,
+                        "status": "failed",
+                        "code": e.status_code,
+                        "error": _error_detail(e),
+                    }
+                )
+                continue
+            prepared_items.append((index, prepared))
+
+        if sum(item.size for _, item in prepared_items) > s.max_bytes:
+            raise HTTPException(413, f"Суммарный размер пакета больше {s.max_upload_mb} МБ")
+
+        for index, prepared in prepared_items:
+            base_name = prepared.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            title = (Path(base_name).stem or "presentation")[:255]
+            try:
+                result = await _store_prepared(
+                    prepared,
+                    title=title,
+                    description=description,
+                    tags=tags_value,
+                    s=s,
+                    drive=drive,
+                )
+                results.append({"index": index, "filename": prepared.filename, **result})
+            except HTTPException as e:
+                duplicate = e.status_code == 409 and isinstance(e.detail, dict)
+                results.append(
+                    {
+                        "index": index,
+                        "filename": prepared.filename,
+                        "status": "duplicate" if duplicate else "failed",
+                        "code": e.status_code,
+                        "error": _error_detail(e),
+                        "drive_url": e.detail.get("drive_url") if duplicate else None,
+                    }
+                )
+
+        results.sort(key=lambda result: result["index"])
+        succeeded = sum(result["status"] == "success" for result in results)
+        duplicates = sum(result["status"] == "duplicate" for result in results)
+        failed = sum(result["status"] == "failed" for result in results)
+        response_code = 201 if failed == 0 and duplicates == 0 else 207
+        return JSONResponse(
+            status_code=response_code,
+            content={
+                "results": results,
+                "total": len(files),
+                "succeeded": succeeded,
+                "duplicates": duplicates,
+                "failed": failed,
+            },
+        )
+    finally:
+        for _, prepared in prepared_items:
+            prepared.path.unlink(missing_ok=True)
+
+
+@app.get(
+    "/api/exports/{export_id}/versions",
+    response_model=VersionsResponse,
+    responses={**ADMIN_RESPONSES, 404: {"description": "Презентация не найдена"}},
+)
+def get_versions(
+    export_id: int,
+    x_admin_token: str | None = Header(default=None),
+    s: Settings = Depends(get_settings),
+):
+    _require_admin(x_admin_token, s)
+    record = db.get_export(s.db_path, export_id)
+    if record is None:
+        raise HTTPException(404, "Презентация не найдена")
+    return {
+        "presentation_id": record["presentation_id"],
+        "versions": db.list_versions(s.db_path, record["presentation_id"]),
+    }
+
+
+@app.post(
+    "/api/exports/{export_id}/versions",
+    status_code=201,
+    response_model=ExportResponse,
+    responses={
+        **ADMIN_RESPONSES,
+        404: {"description": "Презентация не найдена"},
+        409: {"description": "Нет успешной исходной презентации или найден дубликат"},
+        413: {"description": "Превышен лимит размера"},
+        415: {"description": "Неверное расширение или MIME"},
+        502: {"description": "Ошибка Google Drive"},
+    },
+)
+async def create_version(
+    export_id: int,
+    file: UploadFile = File(...),
+    x_admin_token: str | None = Header(default=None),
+    s: Settings = Depends(get_settings),
+    drive: Drive = Depends(get_drive),
+):
+    _require_admin(x_admin_token, s)
+    record = db.get_export(s.db_path, export_id)
+    if record is None:
+        raise HTTPException(404, "Презентация не найдена")
+    versions = db.list_versions(s.db_path, record["presentation_id"])
+    successful = [version for version in versions if version["status"] == "success"]
+    if not successful:
+        raise HTTPException(409, "Нельзя создать версию без успешной исходной презентации")
+    active = next((version for version in successful if version["is_active"]), successful[0])
+    metadata = db.get_export(s.db_path, active["id"])
+    prepared = await _prepare_upload(file, s)
+    try:
+        return await _store_prepared(
+            prepared,
+            title=metadata["title"],
+            description=metadata["description"] or "",
+            tags=metadata["tags"] or "",
+            s=s,
+            drive=drive,
+            presentation_id=record["presentation_id"],
+        )
+    finally:
+        prepared.path.unlink(missing_ok=True)
+
+
+@app.post(
+    "/api/exports/{export_id}/versions/{version_id}/activate",
+    response_model=ActivateVersionResponse,
+    responses={
+        **ADMIN_RESPONSES,
+        404: {"description": "Версия не найдена в указанной презентации"},
+        409: {"description": "Версия не была успешно загружена"},
+    },
+)
+def activate_version(
+    export_id: int,
+    version_id: int,
+    x_admin_token: str | None = Header(default=None),
+    s: Settings = Depends(get_settings),
+):
+    _require_admin(x_admin_token, s)
+    record = db.get_export(s.db_path, export_id)
+    target = db.get_export(s.db_path, version_id)
+    if record is None or target is None or target["presentation_id"] != record["presentation_id"]:
+        raise HTTPException(404, "Версия не найдена")
+    if target["status"] != "success":
+        raise HTTPException(409, "Активировать можно только успешно загруженную версию")
+    db.activate_version(s.db_path, record["presentation_id"], version_id)
+    return {
+        "presentation_id": record["presentation_id"],
+        "active_version_id": version_id,
+        "drive_file_id": target["drive_file_id"],
+        "drive_url": target["drive_url"],
+    }
+
+
+@app.post(
+    "/api/exports/{export_id}/retry",
+    response_model=ExportResponse,
+    responses={
+        **ADMIN_RESPONSES,
+        404: {"description": "Запись загрузки не найдена"},
+        409: {"description": "Запись не failed или отпечаток не совпадает"},
+        413: {"description": "Превышен лимит размера"},
+        415: {"description": "Неверное расширение или MIME"},
+        502: {"description": "Ошибка Google Drive"},
+    },
+)
+async def retry_export(
+    export_id: int,
+    file: UploadFile = File(...),
+    x_admin_token: str | None = Header(default=None),
+    s: Settings = Depends(get_settings),
+    drive: Drive = Depends(get_drive),
+):
+    _require_admin(x_admin_token, s)
+    record = db.get_export(s.db_path, export_id)
+    if record is None:
+        raise HTTPException(404, "Запись загрузки не найдена")
+    if record["status"] != "failed":
+        raise HTTPException(409, "Повторить можно только неудачную загрузку")
+
+    prepared = await _prepare_upload(file, s)
+    try:
+        same_content = (
+            prepared.fingerprint == record["content_fingerprint"]
+            if record["content_fingerprint"] is not None
+            else prepared.sha256 == record["sha256"]
+        )
+        if not same_content:
+            raise HTTPException(409, "Для повтора нужен файл с тем же содержимым")
+        return await _store_prepared(
+            prepared,
+            title=record["title"],
+            description=record["description"] or "",
+            tags=record["tags"] or "",
+            s=s,
+            drive=drive,
+            retry_export_id=export_id,
+            retry_original_sha256=record["sha256"],
+        )
+    finally:
+        prepared.path.unlink(missing_ok=True)
