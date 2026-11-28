@@ -1,11 +1,34 @@
 import asyncio
+import io
 import sqlite3
 import zipfile
 
-from conftest import make_realistic_pptx
-
 from app import db
 from app.dedup import KeyedLock, content_fingerprint
+
+
+def make_realistic_pptx(
+    slide_text="A",
+    core="v1",
+    date_time=(2026, 1, 1, 0, 0, 0),
+    compression=zipfile.ZIP_DEFLATED,
+    reverse=False,
+):
+    parts = [
+        ("[Content_Types].xml", "<Types/>"),
+        ("ppt/presentation.xml", "<p/>"),
+        ("ppt/slides/slide1.xml", f"<s>{slide_text}</s>"),
+        ("docProps/core.xml", f"<core>{core}</core>"),
+    ]
+    if reverse:
+        parts.reverse()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, data in parts:
+            info = zipfile.ZipInfo(name, date_time=date_time)
+            info.compress_type = compression
+            archive.writestr(info, data)
+    return buf.getvalue()
 
 
 def test_fingerprint_ignores_docprops_and_zip_metadata(tmp_path):
