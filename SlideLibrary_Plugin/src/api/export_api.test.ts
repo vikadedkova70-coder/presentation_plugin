@@ -1,5 +1,3 @@
-/* global Blob, File, FormData, Response, fetch, globalThis */
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildBatchExportFormData,
@@ -8,6 +6,7 @@ import {
   uploadPresentations,
 } from "./export_api";
 import type { PresentationFileData } from "../office/presentation";
+import { CONFIG } from "../types/config";
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -20,6 +19,23 @@ function makeFile(fileName: string): PresentationFileData {
   };
 }
 
+function makeSuccessfulItem(index: number, filename: string) {
+  const driveFileId = `drive-id-${index}`;
+  return {
+    index,
+    filename,
+    id: index + 1,
+    presentation_id: index + 1,
+    version_number: 1,
+    is_active: true,
+    title: filename.replace(/\.pptx$/i, ""),
+    status: "success",
+    sha256: `hash-${index}`,
+    drive_file_id: driveFileId,
+    drive_url: `https://drive.google.com/file/d/${driveFileId}/view`,
+  };
+}
+
 function response(body: unknown, status: number): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -28,6 +44,7 @@ function response(body: unknown, status: number): Response {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers();
   vi.stubGlobal("window", {
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
@@ -38,6 +55,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("batch export API", () => {
@@ -56,6 +74,29 @@ describe("batch export API", () => {
     expect(uploadedFiles[1].name).toBe("second.pptx");
     expect(formData.get("description")).toBe("Quarterly report");
     expect(formData.get("tags")).toBe("finance, 2026");
+  });
+
+  it("accepts HTTP 201 when every batch item succeeds", async () => {
+    fetchMock.mockResolvedValueOnce(
+      response(
+        {
+          results: [makeSuccessfulItem(0, "first.pptx"), makeSuccessfulItem(1, "second.pptx")],
+          total: 2,
+          succeeded: 2,
+          duplicates: 0,
+          failed: 0,
+        },
+        201
+      )
+    );
+
+    const result = await uploadPresentations([makeFile("first.pptx"), makeFile("second.pptx")], {
+      description: "Quarterly report",
+      tags: ["finance"],
+    });
+
+    expect(result.results.map((item) => item.status)).toEqual(["success", "success"]);
+    expect(result.succeeded).toBe(2);
   });
 
   it("returns per-file success, duplicate, and failure results from HTTP 207", async () => {
@@ -140,6 +181,78 @@ describe("batch export API", () => {
       name: "ExportApiError",
       status: 207,
     });
+  });
+});
+
+describe("export API transport errors", () => {
+  it.each([
+    { status: 413, message: "Превышен максимальный размер файла." },
+    { status: 502, message: "Ошибка сохранения в Google Drive." },
+  ])("maps HTTP $status to an export error", async ({ status, message }) => {
+    fetchMock.mockResolvedValueOnce(response({ detail: "server detail" }, status));
+
+    await expect(uploadPresentation(new FormData())).rejects.toMatchObject({
+      name: "ExportApiError",
+      status,
+      message,
+    });
+  });
+
+  it("reports timeout without retrying the upload", async () => {
+    fetchMock.mockImplementation(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("Missing abort signal"));
+            return;
+          }
+
+          const abortError = new Error("Request aborted");
+          abortError.name = "AbortError";
+          signal.addEventListener("abort", () => reject(abortError), { once: true });
+        })
+    );
+
+    const request = uploadPresentation(new FormData());
+    const timedOut = expect(request).rejects.toMatchObject({
+      name: "ExportApiError",
+      status: 0,
+      message: "Превышено время ожидания ответа сервера.",
+    });
+    await vi.advanceTimersByTimeAsync(CONFIG.REQUEST_TIMEOUT_MS);
+
+    await timedOut;
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("reports user cancellation without retrying the upload", async () => {
+    fetchMock.mockImplementation(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("Missing abort signal"));
+            return;
+          }
+
+          const abortError = new Error("Request aborted");
+          abortError.name = "AbortError";
+          signal.addEventListener("abort", () => reject(abortError), { once: true });
+        })
+    );
+
+    const externalController = new AbortController();
+    const request = uploadPresentation(new FormData(), externalController.signal);
+    const cancelled = expect(request).rejects.toMatchObject({
+      name: "ExportApiError",
+      status: 0,
+      cancelled: true,
+    });
+    externalController.abort();
+
+    await cancelled;
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });
 

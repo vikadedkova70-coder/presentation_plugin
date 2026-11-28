@@ -3,7 +3,7 @@
  * See LICENSE in the project root for license information.
  */
 
-/* global Office PowerPoint console */
+/* global PowerPoint */
 
 /**
  * Shows a notification when the add-in command is executed.

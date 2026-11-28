@@ -89,6 +89,8 @@ function readCompressedFile(): Promise<Blob> {
   });
 }
 
+// Control characters are intentionally excluded from filenames.
+// eslint-disable-next-line no-control-regex
 const FORBIDDEN_CHARS = /[<>:"/\\|?*\u0000-\u001F]/g;
 
 export function sanitizeFileName(raw: string): string {
@@ -109,7 +111,9 @@ export function getSavedBaseName(): string | null {
   let decoded = last;
   try {
     decoded = decodeURIComponent(last);
-  } catch {}
+  } catch {
+    decoded = last;
+  }
 
   const base = sanitizeFileName(decoded.replace(/\.(pptx|pptm|ppsx|potx|pps|ppt)$/i, ""));
   return base || null;
