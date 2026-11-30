@@ -11,12 +11,30 @@ const PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.
 const SLICE_SIZE = 1024 * 1024; // 1 МБ
 const toMB = (bytes: number) => (bytes / 1024 / 1024).toFixed(1) + " МБ";
 
+function hasOfficeDocumentContext(): boolean {
+  return (
+    typeof Office !== "undefined" &&
+    Boolean(Office.context) &&
+    Boolean(Office.context.document) &&
+    typeof Office.context.document.getFileAsync === "function"
+  );
+}
+
 export async function getPresentationBlob(title: string): Promise<PresentationFileData> {
   const blob = await readCompressedFile();
   return { blob, fileName: buildFileName(title) };
 }
 
 function readCompressedFile(): Promise<Blob> {
+  if (!hasOfficeDocumentContext()) {
+    return Promise.reject(
+      new ExportError(
+        "FILE_READ_FAILED",
+        "Контекст документа PowerPoint недоступен. Откройте плагин внутри PowerPoint."
+      )
+    );
+  }
+
   return new Promise((resolve, reject) => {
     Office.context.document.getFileAsync(
       Office.FileType.Compressed,
@@ -102,6 +120,10 @@ export function sanitizeFileName(raw: string): string {
 }
 
 export function getSavedBaseName(): string | null {
+  if (!hasOfficeDocumentContext()) {
+    return null;
+  }
+
   const url = Office.context.document.url;
   if (!url) return null;
 
