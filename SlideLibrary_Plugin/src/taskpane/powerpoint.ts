@@ -1,6 +1,11 @@
 import { getPresentationBlob, getSavedBaseName } from "../office/presentation";
 import type { PresentationFileData } from "../office/presentation";
-import { uploadPresentation, uploadPresentations, buildExportFormData, ExportApiError } from "../api/export_api";
+import {
+  uploadPresentation,
+  uploadPresentations,
+  buildExportFormData,
+  ExportApiError,
+} from "../api/export_api";
 import {
   validateExportForm,
   validatePresentationFile,
@@ -416,10 +421,7 @@ async function handleBatchUploadSubmit(event: Event): Promise<void> {
   }
 }
 
-function renderBatchResults(
-  sentFiles: PresentationFileData[],
-  result: BatchExportResult
-): void {
+function renderBatchResults(sentFiles: PresentationFileData[], result: BatchExportResult): void {
   const section = document.getElementById("batch-results-section");
   const list = document.getElementById("batch-results-list") as HTMLUListElement | null;
 

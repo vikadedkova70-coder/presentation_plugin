@@ -10,8 +10,12 @@ const browserGlobals = {
   FormData: "readonly",
   HTMLAnchorElement: "readonly",
   HTMLButtonElement: "readonly",
+  HTMLElement: "readonly",
+  HTMLFormElement: "readonly",
   HTMLInputElement: "readonly",
+  HTMLParagraphElement: "readonly",
   HTMLTextAreaElement: "readonly",
+  HTMLUListElement: "readonly",
   Office: "readonly",
   Response: "readonly",
   URL: "readonly",
@@ -19,6 +23,7 @@ const browserGlobals = {
   document: "readonly",
   fetch: "readonly",
   globalThis: "readonly",
+  setTimeout: "readonly",
   window: "readonly",
 };
 
