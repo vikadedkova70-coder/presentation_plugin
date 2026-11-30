@@ -2,6 +2,7 @@ import io
 import os
 import tempfile
 import zipfile
+import asyncio
 
 _dir = tempfile.mkdtemp()
 os.environ["DB_PATH"] = os.path.join(_dir, "test.db")
@@ -20,6 +21,8 @@ from app.main import app, get_drive
 class FakeDrive:
     def __init__(self):
         self.fail = False
+        self.fail_after_accept = False
+        self.delay = 0
         self.calls = 0
         self.folder_ids = []
         self.permissions = {}
@@ -29,8 +32,20 @@ class FakeDrive:
         self.folder_ids.append(folder_id)
         assert path.exists()
         if self.fail:
+            self.calls += 1
             raise DriveError("boom")
-        return {"id": f"id{self.calls}", "webViewLink": f"https://drive.example/{self.calls}"}
+        export_id = (app_properties or {}).get("backend_export_id")
+        if export_id in self.files:
+            return self.files[export_id]
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        self.calls += 1
+        info = {"id": f"id{self.calls}", "webViewLink": f"https://drive.example/{self.calls}"}
+        if export_id:
+            self.files[export_id] = info
+        if self.fail_after_accept:
+            raise DriveError("response lost after Drive accepted the file")
+        return info
 
     async def list_folders(self):
         return [{"id": "folder-1", "name": "Presentations"}]

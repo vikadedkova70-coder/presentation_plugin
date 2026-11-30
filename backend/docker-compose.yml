@@ -1,3 +1,4 @@
+
 services:
   api:
     build: .
@@ -6,7 +7,7 @@ services:
     environment:
       DB_PATH: /data/slidoteka.db
     volumes:
-      - ./data:/data          # здесь живёт SQLite — переживает перезапуск
+      - ./data:/data
     expose:
       - "8000"
 
@@ -20,7 +21,7 @@ services:
       DOMAIN: ${DOMAIN}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./addin-dist:/srv/addin:ro   # сюда Ольга кладёт собранный плагин (npm run build -> dist)
+      - ${ADDIN_DIR:-./addin-dist-prod}:/srv/addin:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

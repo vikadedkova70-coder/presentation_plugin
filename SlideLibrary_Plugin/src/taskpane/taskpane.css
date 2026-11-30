@@ -1,0 +1,430 @@
+body {
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+    margin: 0;
+    padding: 0;
+    background-color: #fafafa;
+    color: #323130;
+    font-size: 14px;
+}
+
+.ms-welcome {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    box-sizing: border-box;
+}
+
+.header {
+    padding: 20px 20px 0 20px;
+    background-color: #ffffff;
+    border-bottom: 1px solid #edebe9;
+}
+
+h2 {
+    margin: 0 0 4px 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: #201f1e;
+}
+
+.subtitle {
+    margin: 0 0 14px 0;
+    font-size: 12px;
+    color: #605e5c;
+}
+
+/* Вкладки режимов */
+.mode-tabs {
+    display: flex;
+    gap: 4px;
+}
+
+.mode-tab {
+    flex: 1;
+    padding: 9px 10px;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    color: #605e5c;
+    cursor: pointer;
+    transition: color 0.12s ease, border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.mode-tab:hover:not(:disabled) {
+    color: #201f1e;
+    background-color: #f3f2f1;
+}
+
+.mode-tab.active {
+    color: #C16A3D;
+    border-bottom-color: #E88D5D;
+}
+
+.mode-tab:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.main-content {
+    padding: 20px;
+    overflow-y: auto;
+    flex: 1;
+    background-color: #ffffff;
+}
+
+#export-form,
+#batch-upload-form {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.ms-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.ms-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: #323130;
+}
+
+.required {
+    color: #a80000;
+}
+
+.ms-input,
+.ms-textarea {
+    width: 100%;
+    padding: 8px 12px;
+    border: 1px solid #8a8886;
+    border-radius: 2px;
+    box-sizing: border-box;
+    font-size: 13px;
+    font-family: inherit;
+    background-color: #ffffff;
+    color: #323130;
+    transition: border-color 0.1s ease;
+}
+
+.ms-input:hover:not(:disabled),
+.ms-textarea:hover:not(:disabled) {
+    border-color: #323130;
+}
+
+.ms-input:focus,
+.ms-textarea:focus {
+    border-color: #E88D5D;
+    outline: none;
+    box-shadow: 0 0 0 1px #E88D5D;
+}
+
+.ms-input:disabled,
+.ms-textarea:disabled {
+    background-color: #f3f2f1;
+    color: #a19f9d;
+}
+
+.ms-textarea {
+    resize: vertical;
+    min-height: 70px;
+}
+
+.ms-file-input {
+    font-size: 12px;
+    color: #323130;
+    padding: 6px 0;
+}
+
+.ms-file-input:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.batch-picker-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.batch-meta {
+    margin: 0;
+    font-size: 12px;
+    color: #605e5c;
+}
+
+.inline-error {
+    margin: 0;
+    padding: 8px 10px;
+    font-size: 12px;
+    color: #a80000;
+    background-color: #fde7e9;
+    border-left: 3px solid #a80000;
+    border-radius: 2px;
+}
+
+.ms-button-primary {
+    width: 100%;
+    padding: 10px 16px;
+    background-color: #E88D5D;
+    color: #ffffff;
+    border: none;
+    border-radius: 2px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    transition: background-color 0.1s ease;
+    margin-top: 4px;
+}
+
+.ms-button-primary:hover:not(:disabled) {
+    background-color: #D97D4D;
+}
+
+.ms-button-primary:active:not(:disabled) {
+    background-color: #C16A3D;
+}
+
+.ms-button-primary:disabled {
+    background-color: #f3f2f1;
+    color: #a19f9d;
+    cursor: not-allowed;
+    border: 1px solid #edebe9;
+}
+
+.ms-button-secondary {
+    padding: 4px 10px;
+    background-color: #ffffff;
+    color: #323130;
+    border: 1px solid #8a8886;
+    border-radius: 2px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.ms-button-secondary:hover:not(:disabled) {
+    background-color: #f3f2f1;
+    border-color: #323130;
+}
+
+.ms-button-secondary:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* Список выбранных файлов */
+.batch-file-list {
+    list-style: none;
+    margin: 4px 0 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.batch-file-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    background-color: #faf9f8;
+    border: 1px solid #edebe9;
+    border-radius: 2px;
+}
+
+.batch-file-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+}
+
+.batch-file-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #201f1e;
+    word-break: break-word;
+}
+
+.batch-file-size {
+    font-size: 11px;
+    color: #605e5c;
+}
+
+.batch-remove-btn {
+    flex-shrink: 0;
+    padding: 4px 8px;
+    background: transparent;
+    color: #a80000;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.batch-remove-btn:hover:not(:disabled) {
+    background-color: #fde7e9;
+    border-color: #f1707b;
+}
+
+.batch-remove-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+/* Статус-бокс */
+.status-box {
+    margin-top: 16px;
+    padding: 12px;
+    border-radius: 2px;
+    font-size: 13px;
+    border-left: 4px solid transparent;
+}
+
+.status-box p {
+    margin: 0;
+    white-space: pre-line;
+}
+
+.status-box.info {
+    background-color: #f3f2f1;
+    color: #323130;
+    border-left-color: #0078d4;
+}
+
+.status-box.success {
+    background-color: #eff6ed;
+    color: #107c10;
+    border-left-color: #107c10;
+}
+
+.status-box.error {
+    background-color: #fde7e9;
+    color: #a80000;
+    border-left-color: #a80000;
+}
+
+.hidden {
+    display: none !important;
+}
+
+#result-link {
+    display: inline-block;
+    margin-top: 6px;
+    color: #0078d4;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+#result-link:hover {
+    text-decoration: underline;
+}
+
+/* Результаты пакетной загрузки по файлам */
+.batch-results {
+    margin-top: 18px;
+}
+
+.batch-results-title {
+    margin: 0 0 8px 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: #201f1e;
+}
+
+.batch-results-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.batch-result-card {
+    padding: 10px 12px;
+    border-radius: 2px;
+    border: 1px solid #edebe9;
+    border-left-width: 4px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.batch-result-card.success {
+    border-left-color: #107c10;
+    background-color: #f7fbf6;
+}
+
+.batch-result-card.duplicate {
+    border-left-color: #d83b01;
+    background-color: #fff9f5;
+}
+
+.batch-result-card.failed {
+    border-left-color: #a80000;
+    background-color: #fef6f6;
+}
+
+.batch-result-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.batch-result-filename {
+    font-size: 13px;
+    font-weight: 600;
+    color: #201f1e;
+    word-break: break-word;
+}
+
+.batch-result-badge {
+    flex-shrink: 0;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.batch-result-card.success .batch-result-badge {
+    color: #107c10;
+}
+
+.batch-result-card.duplicate .batch-result-badge {
+    color: #d83b01;
+}
+
+.batch-result-card.failed .batch-result-badge {
+    color: #a80000;
+}
+
+.batch-result-detail {
+    margin: 0;
+    font-size: 12px;
+    color: #323130;
+    word-break: break-word;
+}
+
+.batch-result-link {
+    align-self: flex-start;
+    font-size: 12px;
+    font-weight: 600;
+    color: #0078d4;
+    text-decoration: none;
+}
+
+.batch-result-link:hover {
+    text-decoration: underline;
+}

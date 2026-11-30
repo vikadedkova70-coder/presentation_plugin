@@ -21,15 +21,30 @@ class DriveError(Exception):
 
 
 class Drive(Protocol):
-    async def upload(self, path: Path, name: str, description: str, mime: str) -> dict: ...
+    async def upload(
+        self, path: Path, name: str, description: str, mime: str,
+        app_properties: dict[str, str] | None = None,
+    ) -> dict: ...
 
 
 class StubDrive:
     """Заглушка: ничего не отправляет. Нужна, чтобы фронтенд работал до настройки Google."""
 
-    async def upload(self, path: Path, name: str, description: str, mime: str) -> dict:
-        fake_id = f"stub-{path.stem}"
-        return {"id": fake_id, "name": name, "webViewLink": f"https://example.com/stub/{fake_id}"}
+    def __init__(self) -> None:
+        self._files: dict[str, dict] = {}
+
+    async def upload(
+        self, path: Path, name: str, description: str, mime: str,
+        app_properties: dict[str, str] | None = None,
+    ) -> dict:
+        export_id = (app_properties or {}).get("backend_export_id")
+        if export_id and export_id in self._files:
+            return self._files[export_id]
+        fake_id = f"stub-{export_id}" if export_id else f"stub-{path.stem}"
+        info = {"id": fake_id, "name": name, "webViewLink": f"https://example.com/stub/{fake_id}"}
+        if export_id:
+            self._files[export_id] = info
+        return info
 
 
 async def _iter_file(path: Path, chunk: int = 1024 * 1024) -> AsyncIterator[bytes]:
@@ -80,14 +95,83 @@ class DriveClient:
         token = await anyio.to_thread.run_sync(self._token_sync)
         return {"Authorization": f"Bearer {token}"}
 
-    async def upload(self, path: Path, name: str, description: str, mime: str) -> dict:
+    async def _find_by_export_id(self, auth: dict[str, str], export_id: str) -> dict | None:
+        timeout = httpx.Timeout(30.0, connect=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(
+                    API_URL,
+                    params={
+                        "q": (
+                            "appProperties has { key='backend_export_id' "
+                            f"and value='{export_id}' }} and trashed=false"
+                        ),
+                        "supportsAllDrives": "true",
+                        "includeItemsFromAllDrives": "true",
+                        "fields": "files(id,name,webViewLink)",
+                    },
+                    headers=auth,
+                )
+                response.raise_for_status()
+                files = response.json().get("files", [])
+                return files[0] if files else None
+        except DriveError:
+            raise
+        except httpx.HTTPStatusError as e:
+            raise DriveError(f"Drive HTTP {e.response.status_code}: {e.response.text[:300]}") from e
+        except (httpx.HTTPError, ValueError) as e:
+            raise DriveError(f"Drive network/protocol error: {e!r}") from e
+
+    async def _ensure_public(self, auth: dict[str, str], file_id: str) -> None:
+        timeout = httpx.Timeout(30.0, connect=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(
+                    f"{API_URL}/{file_id}/permissions",
+                    params={
+                        "supportsAllDrives": "true",
+                        "fields": "permissions(type,role)",
+                    },
+                    headers=auth,
+                )
+                response.raise_for_status()
+                permissions = response.json().get("permissions", [])
+                if any(p.get("type") == "anyone" and p.get("role") == "reader" for p in permissions):
+                    return
+                response = await client.post(
+                    f"{API_URL}/{file_id}/permissions",
+                    params={"supportsAllDrives": "true"},
+                    headers=auth,
+                    json={"role": "reader", "type": "anyone"},
+                )
+                response.raise_for_status()
+        except DriveError:
+            raise
+        except httpx.HTTPStatusError as e:
+            raise DriveError(f"Drive HTTP {e.response.status_code}: {e.response.text[:300]}") from e
+        except (httpx.HTTPError, ValueError) as e:
+            raise DriveError(f"Drive network/protocol error: {e!r}") from e
+
+    async def upload(
+        self, path: Path, name: str, description: str, mime: str,
+        app_properties: dict[str, str] | None = None,
+    ) -> dict:
         size = path.stat().st_size
         metadata = {"name": name, "description": description}
+        export_id = (app_properties or {}).get("backend_export_id")
+        if app_properties:
+            metadata["appProperties"] = app_properties
         if self._folder_id:
             metadata["parents"] = [self._folder_id]
         timeout = httpx.Timeout(600.0, connect=10.0)
         try:
             auth = await self._headers()
+            if export_id:
+                existing = await self._find_by_export_id(auth, export_id)
+                if existing:
+                    if self._make_public:
+                        await self._ensure_public(auth, existing["id"])
+                    return existing
             async with httpx.AsyncClient(timeout=timeout) as client:
                 init = await client.post(
                     UPLOAD_URL,
@@ -116,14 +200,10 @@ class DriveClient:
                 info = put.json()
 
                 if self._make_public:
-                    perm = await client.post(
-                        f"{API_URL}/{info['id']}/permissions",
-                        params={"supportsAllDrives": "true"},
-                        headers=auth,
-                        json={"role": "reader", "type": "anyone"},
-                    )
-                    perm.raise_for_status()
+                    await self._ensure_public(auth, info["id"])
                 return info
+        except DriveError:
+            raise
         except httpx.HTTPStatusError as e:
             raise DriveError(f"Drive HTTP {e.response.status_code}: {e.response.text[:300]}") from e
         except (httpx.HTTPError, KeyError) as e:
