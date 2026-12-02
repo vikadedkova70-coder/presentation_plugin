@@ -21,13 +21,16 @@ from xml.etree import ElementTree as ET
 VOLATILE_PREFIXES = ("docProps/",)
 VOLATILE_NAMES = frozenset({"ppt/revisionInfo.xml"})
 VIEW_PARTS = frozenset({"ppt/viewProps.xml", "ppt/_rels/viewProps.xml.rels"})
-FINGERPRINT_VERSION = 3
-DRAWING_PART = re.compile(
+FINGERPRINT_VERSION = 4
+NORMALIZED_XML_PART = re.compile(
     r"ppt/(?:slides/slide|slideLayouts/slideLayout|slideMasters/slideMaster|"
-    r"notesSlides/notesSlide|notesMasters/notesMaster|handoutMasters/handoutMaster)[0-9]+\.xml\Z"
+    r"notesSlides/notesSlide|notesMasters/notesMaster|handoutMasters/handoutMaster|"
+    r"webextensions/webextension)[0-9]+\.xml\Z"
 )
 PRESENTATION = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+WEB_EXTENSION = "{http://schemas.microsoft.com/office/webextensions/webextension/2010/11}"
+WEB_EXTENSION_CONTENT = {WEB_EXTENSION + "bindings", WEB_EXTENSION + "snapshot", DRAWING + "extLst"}
 POWERPOINT_2010 = "{http://schemas.microsoft.com/office/powerpoint/2010/main}"
 SHAPE_CREATION_ID = "{http://schemas.microsoft.com/office/drawing/2014/main}creationId"
 SLIDE_EDITOR_IDS = {POWERPOINT_2010 + "creationId", POWERPOINT_2010 + "modId"}
@@ -83,11 +86,20 @@ def _remove_editor_ids(root: ET.Element, *, preserve_shape_ids: bool) -> None:
                     parents[extension_list].remove(extension_list)
 
 
-def _normalize_drawing_part(data: bytes, *, preserve_shape_ids: bool) -> bytes:
+def _normalize_xml_part(data: bytes, *, preserve_shape_ids: bool) -> bytes:
     try:
         root = ET.fromstring(data, parser=ET.XMLParser(target=_DrawingTreeBuilder()))
     except (ET.ParseError, LookupError):
         return data
+    if root.tag == WEB_EXTENSION + "webextension":
+        # A task pane's instance ID is document-specific. The add-in reference and settings still count.
+        if any(
+            len(child) or child.attrib or (child.text or "").strip()
+            for child in root if child.tag in WEB_EXTENSION_CONTENT
+        ):
+            return data
+        root.attrib.pop("id", None)
+        return ET.tostring(root, encoding="utf-8")
     if root.tag not in DRAWING_ROOTS:
         return data
 
@@ -121,7 +133,7 @@ def _normalize_drawing_part(data: bytes, *, preserve_shape_ids: bool) -> bytes:
 
 
 def _part_digests(
-    path: Path, max_uncompressed: int, *, include_view: bool = False, normalize_drawings: bool = False,
+    path: Path, max_uncompressed: int, *, include_view: bool = False, normalize_xml: bool = False,
 ) -> tuple[dict[str, str], dict[str, str]]:
     result: dict[str, str] = {}
     adjusted: dict[str, str] = {}
@@ -133,7 +145,7 @@ def _part_digests(
             if info.is_dir() or (is_volatile(info.filename) and not (include_view and info.filename in VIEW_PARTS)):
                 continue
             h = hashlib.sha256()
-            xml = bytearray() if normalize_drawings and DRAWING_PART.fullmatch(info.filename) else None
+            xml = bytearray() if normalize_xml and NORMALIZED_XML_PART.fullmatch(info.filename) else None
             with z.open(info) as f:
                 while chunk := f.read(READ_CHUNK):
                     total += len(chunk)
@@ -144,7 +156,7 @@ def _part_digests(
                         xml.extend(chunk)
             result[info.filename] = h.hexdigest()
             if xml is not None:
-                normalized = _normalize_drawing_part(bytes(xml), preserve_shape_ids=preserve_shape_ids)
+                normalized = _normalize_xml_part(bytes(xml), preserve_shape_ids=preserve_shape_ids)
                 adjusted[info.filename] = hashlib.sha256(normalized).hexdigest()
     return result, adjusted
 
@@ -170,7 +182,7 @@ def content_fingerprint(path: Path, max_uncompressed: int) -> str:
 
 def content_fingerprints(path: Path, max_uncompressed: int) -> tuple[str, str]:
     """Текущий и прежний отпечатки за одно чтение ZIP."""
-    digests, adjusted = _part_digests(path, max_uncompressed, include_view=True, normalize_drawings=True)
+    digests, adjusted = _part_digests(path, max_uncompressed, include_view=True, normalize_xml=True)
     normalized = {name: digest for name, digest in digests.items() if name not in VIEW_PARTS}
     normalized.update(adjusted)
     return _fingerprint(normalized), _fingerprint(digests)

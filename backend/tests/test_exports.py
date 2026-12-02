@@ -334,6 +334,33 @@ def test_independently_created_decks_deduplicate_across_titles(client, fake_driv
     assert post(client, make_independent_pptx(48, media=b"new image")).status_code == 201
 
 
+def make_pptx_with_taskpane(instance_id, *, reference_id="slide-library", bindings=""):
+    package = io.BytesIO(make_pptx("same-slide-with-taskpane"))
+    extension = (
+        '<we:webextension xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11" '
+        f'id="{instance_id}"><we:reference id="{reference_id}"/>'
+        f"<we:properties/><we:bindings>{bindings}</we:bindings><we:snapshot/></we:webextension>"
+    )
+    with zipfile.ZipFile(package, "a") as archive:
+        archive.writestr("ppt/webextensions/webextension1.xml", extension)
+    return package.getvalue()
+
+
+def test_different_taskpane_instances_do_not_create_duplicate_uploads(client, fake_drive):
+    original = post(client, make_pptx_with_taskpane("instance-one"), title="First upload with the add-in")
+    assert original.status_code == 201
+
+    repeated = post(client, make_pptx_with_taskpane("instance-two"), title="Second upload with the add-in")
+    assert repeated.status_code == 409
+    assert repeated.json()["detail"]["drive_url"] == original.json()["drive_url"]
+    assert fake_drive.calls == 1
+
+    assert post(client, make_pptx_with_taskpane("instance-three", reference_id="other-add-in")).status_code == 201
+    bindings = '<we:binding id="linked-content"/>'
+    assert post(client, make_pptx_with_taskpane("bound-one", bindings=bindings)).status_code == 201
+    assert post(client, make_pptx_with_taskpane("bound-two", bindings=bindings)).status_code == 201
+
+
 @pytest.fixture()
 def indexed_drive(tmp_path, fake_drive, monkeypatch):
     settings = get_settings().model_copy(update={
