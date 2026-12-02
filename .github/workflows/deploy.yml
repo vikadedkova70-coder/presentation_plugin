@@ -6,6 +6,11 @@ on:
     branches:
       - main
 
+concurrency:
+  group: slidoteka-production-vps
+  queue: max
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
