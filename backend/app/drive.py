@@ -14,6 +14,7 @@ SCOPES = ["https://www.googleapis.com/auth/drive"]
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
 API_URL = "https://www.googleapis.com/drive/v3/files"
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 
 class DriveError(Exception):
@@ -21,6 +22,10 @@ class DriveError(Exception):
 
 
 class Drive(Protocol):
+    async def list_presentations(self) -> list[dict]: ...
+
+    async def download(self, file_id: str, path: Path, max_bytes: int) -> int: ...
+
     async def upload(
         self, path: Path, name: str, description: str, mime: str,
         app_properties: dict[str, str] | None = None,
@@ -45,6 +50,12 @@ class StubDrive:
         if export_id:
             self._files[export_id] = info
         return info
+
+    async def list_presentations(self) -> list[dict]:
+        return []
+
+    async def download(self, file_id: str, path: Path, max_bytes: int) -> int:
+        raise DriveError("Google Drive is disabled")
 
 
 async def _iter_file(path: Path, chunk: int = 1024 * 1024) -> AsyncIterator[bytes]:
@@ -92,8 +103,11 @@ class DriveClient:
         return self._creds.token
 
     async def _headers(self) -> dict[str, str]:
-        token = await anyio.to_thread.run_sync(self._token_sync)
-        return {"Authorization": f"Bearer {token}"}
+        try:
+            token = await anyio.to_thread.run_sync(self._token_sync)
+            return {"Authorization": f"Bearer {token}"}
+        except Exception as e:
+            raise DriveError(f"Drive auth error: {e!r}") from e
 
     async def _find_by_export_id(self, auth: dict[str, str], export_id: str) -> dict | None:
         timeout = httpx.Timeout(30.0, connect=10.0)
@@ -121,6 +135,75 @@ class DriveClient:
             raise DriveError(f"Drive HTTP {e.response.status_code}: {e.response.text[:300]}") from e
         except (httpx.HTTPError, ValueError) as e:
             raise DriveError(f"Drive network/protocol error: {e!r}") from e
+
+    async def list_presentations(self) -> list[dict]:
+        if not self._folder_id:
+            raise DriveError("Не задана папка GOOGLE_DRIVE_FOLDER_ID")
+        auth = await self._headers()
+        folder_id = self._folder_id.replace("\\", "\\\\").replace("'", "\\'")
+        query = (
+            f"'{folder_id}' in parents and "
+            f"mimeType='{PPTX_MIME}' and trashed=false"
+        )
+        files = []
+        page_token = None
+        timeout = httpx.Timeout(30.0, connect=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                while True:
+                    params = {
+                        "q": query,
+                        "pageSize": 1000,
+                        "supportsAllDrives": "true",
+                        "includeItemsFromAllDrives": "true",
+                        "fields": (
+                            "nextPageToken,files(id,name,mimeType,webViewLink,"
+                            "description,size)"
+                        ),
+                    }
+                    if page_token:
+                        params["pageToken"] = page_token
+                    response = await client.get(API_URL, params=params, headers=auth)
+                    response.raise_for_status()
+                    result = response.json()
+                    files.extend(result.get("files", []))
+                    page_token = result.get("nextPageToken")
+                    if not page_token:
+                        return files
+        except httpx.HTTPStatusError as e:
+            raise DriveError(f"Drive HTTP {e.response.status_code}: {e.response.text[:300]}") from e
+        except (httpx.HTTPError, ValueError) as e:
+            raise DriveError(f"Drive network/protocol error: {e!r}") from e
+
+    async def download(self, file_id: str, path: Path, max_bytes: int) -> int:
+        auth = await self._headers()
+        timeout = httpx.Timeout(600.0, connect=10.0)
+        size = 0
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream(
+                    "GET",
+                    f"{API_URL}/{file_id}",
+                    params={"alt": "media", "supportsAllDrives": "true"},
+                    headers=auth,
+                ) as response:
+                    response.raise_for_status()
+                    content_length = response.headers.get("content-length")
+                    if content_length and int(content_length) > max_bytes:
+                        raise DriveError(f"Файл превышает лимит {max_bytes} байт")
+                    with path.open("wb") as target:
+                        async for chunk in response.aiter_bytes(1024 * 1024):
+                            size += len(chunk)
+                            if size > max_bytes:
+                                raise DriveError(f"Файл превышает лимит {max_bytes} байт")
+                            target.write(chunk)
+            return size
+        except DriveError:
+            raise
+        except httpx.HTTPStatusError as e:
+            raise DriveError(f"Drive HTTP {e.response.status_code}: {e.response.text[:300]}") from e
+        except (httpx.HTTPError, OSError, ValueError) as e:
+            raise DriveError(f"Drive download error: {e!r}") from e
 
     async def _ensure_public(self, auth: dict[str, str], file_id: str) -> None:
         timeout = httpx.Timeout(30.0, connect=10.0)

@@ -217,6 +217,36 @@ def mark_success(db_path: str, rec_id: int, drive_file_id: str, drive_url: str) 
         )
 
 
+def import_success(
+    db_path: str, *, title: str, description: str, filename: str, sha256: str,
+    content_fingerprint: str, size: int, drive_file_id: str, drive_url: str,
+) -> bool:
+    with connect(db_path) as c:
+        c.execute("BEGIN IMMEDIATE")
+        duplicate = c.execute(
+            "SELECT 1 FROM exports WHERE status='success' "
+            "AND (sha256=? OR content_fingerprint=?) LIMIT 1",
+            (sha256, content_fingerprint),
+        ).fetchone()
+        if duplicate:
+            return False
+        cur = c.execute(
+            "INSERT INTO exports(title,description,tags,filename,sha256,content_fingerprint,"
+            "size_bytes,status,presentation_id,version_number,is_active,drive_file_id,drive_url) "
+            "VALUES (?,?, '', ?,?,?,?,'success',NULL,1,0,?,?)",
+            (
+                title, description, filename, sha256, content_fingerprint, size,
+                drive_file_id, drive_url,
+            ),
+        )
+        rec_id = cur.lastrowid
+        c.execute(
+            "UPDATE exports SET presentation_id=?,is_active=1 WHERE id=?",
+            (rec_id, rec_id),
+        )
+        return True
+
+
 def mark_failed(db_path: str, rec_id: int, error: str) -> None:
     with connect(db_path) as c:
         c.execute("UPDATE exports SET status='failed', error=? WHERE id=?", (error[:1000], rec_id))

@@ -27,6 +27,8 @@ class FakeDrive:
         self.folder_ids = []
         self.permissions = {}
         self.files = {}
+        self.presentations = []
+        self.presentation_bytes = {}
 
     async def upload(self, path, name, description, mime, app_properties=None):
         assert path.exists()
@@ -44,6 +46,16 @@ class FakeDrive:
         if self.fail_after_accept:
             raise DriveError("response lost after Drive accepted the file")
         return info
+
+    async def list_presentations(self):
+        return self.presentations
+
+    async def download(self, file_id, path, max_bytes):
+        content = self.presentation_bytes[file_id]
+        if len(content) > max_bytes:
+            raise DriveError("file exceeds configured limit")
+        path.write_bytes(content)
+        return len(content)
 
     async def list_folders(self):
         return [{"id": "folder-1", "name": "Presentations"}]

@@ -3,6 +3,8 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 from conftest import make_pptx
+from app.config import get_settings
+from app.main import app
 
 PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 ADMIN = {"X-Admin-Token": "test-admin"}
@@ -23,6 +25,7 @@ def test_health(client):
 def test_openapi_lists_implemented_routes(client):
     paths = client.get("/openapi.json").json()["paths"]
     assert "/api/exports/batch" in paths
+    assert "/api/exports/sync-drive" in paths
     assert "/api/exports/{export_id}/versions" in paths
     assert "/api/exports/{export_id}/versions/{version_id}/activate" in paths
     assert "/api/exports/{export_id}/retry" in paths
@@ -44,6 +47,37 @@ def test_duplicate_returns_409_with_link(client):
     r = post(client, data)
     assert r.status_code == 409
     assert r.json()["detail"]["drive_url"]
+
+
+def test_sync_drive_imports_existing_files_and_is_idempotent(client, fake_drive):
+    data = make_pptx("already-in-drive")
+    fake_drive.presentations = [
+        {
+            "id": "drive-existing",
+            "name": "Existing deck.pptx",
+            "webViewLink": "https://drive.example/existing",
+        }
+    ]
+    fake_drive.presentation_bytes["drive-existing"] = data
+    app.dependency_overrides[get_settings] = lambda: get_settings().model_copy(
+        update={"drive_stub": False, "google_drive_folder_id": "test-folder"}
+    )
+    try:
+        synced = client.post("/api/exports/sync-drive", headers=ADMIN)
+        assert synced.status_code == 200
+        assert synced.json()["imported"] == 1
+        assert synced.json()["duplicates"] == 0
+
+        duplicate = post(client, data)
+        assert duplicate.status_code == 409
+        assert duplicate.json()["detail"]["drive_url"] == "https://drive.example/existing"
+
+        synced_again = client.post("/api/exports/sync-drive", headers=ADMIN)
+        assert synced_again.status_code == 200
+        assert synced_again.json()["imported"] == 0
+        assert synced_again.json()["duplicates"] == 1
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
 
 
 def test_concurrent_duplicate_returns_one_success_and_one_link(client, fake_drive):

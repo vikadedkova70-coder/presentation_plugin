@@ -101,3 +101,25 @@ def test_init_db_migrates_existing_exports_table(tmp_path):
     retried = db.get_export(str(path), 2)
     assert retried["status"] == "pending"
     assert retried["content_fingerprint"] == "new-fingerprint"
+
+
+def test_successful_fingerprint_survives_database_reinitialization(tmp_path):
+    path = str(tmp_path / "persistent.db")
+    db.init_db(path)
+    record_id = db.create_pending(
+        path,
+        title="Persistent",
+        description="",
+        tags="",
+        filename="persistent.pptx",
+        sha256="persistent-sha",
+        content_fingerprint="persistent-fingerprint",
+        size=42,
+    )
+    db.mark_success(path, record_id, "drive-id", "https://drive.example/persistent")
+
+    db.init_db(path)
+
+    record = db.find_success_by_fingerprint(path, "persistent-fingerprint")
+    assert record is not None
+    assert record["id"] == record_id

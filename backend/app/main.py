@@ -131,6 +131,14 @@ class HistoryResponse(BaseModel):
     offset: int
 
 
+class DriveSyncResponse(BaseModel):
+    total: int
+    imported: int
+    duplicates: int
+    failed: int
+    errors: list[dict[str, str]]
+
+
 @lru_cache
 def get_drive() -> Drive:
     s = get_settings()
@@ -334,6 +342,92 @@ def list_exports(
     """Журнал загрузок для страницы администратора."""
     _require_admin(x_admin_token, s)
     return db.list_exports(s.db_path, limit, offset, status)
+
+
+@app.post(
+    "/api/exports/sync-drive",
+    response_model=DriveSyncResponse,
+    responses={
+        **ADMIN_RESPONSES,
+        502: {"description": "Не удалось получить список файлов из Google Drive"},
+        503: {"description": "Google Drive или папка для импорта не настроены"},
+    },
+)
+async def sync_drive(
+    x_admin_token: str | None = Header(default=None),
+    s: Settings = Depends(get_settings),
+    drive: Drive = Depends(get_drive),
+):
+    _require_admin(x_admin_token, s)
+    if s.drive_stub or not s.google_drive_folder_id:
+        raise HTTPException(503, "Для синхронизации задайте Google Drive и GOOGLE_DRIVE_FOLDER_ID")
+    try:
+        files = await drive.list_presentations()
+    except DriveError as e:
+        raise HTTPException(502, "Не удалось получить список из Google Drive") from e
+
+    imported = 0
+    duplicates = 0
+    errors: list[dict[str, str]] = []
+    for item in files:
+        filename = str(item.get("name") or f"{item.get('id', 'unknown')}.pptx")
+        file_id = str(item.get("id") or "")
+        if not file_id:
+            errors.append({"filename": filename, "error": "У файла отсутствует Google Drive ID"})
+            continue
+
+        tmp_path = None
+        try:
+            with NamedTemporaryFile(delete=False, suffix=".pptx") as tmp:
+                tmp_path = Path(tmp.name)
+            size = await drive.download(file_id, tmp_path, s.max_bytes)
+            if size == 0 or not _is_valid_pptx(tmp_path):
+                raise ValueError("Файл повреждён или не является презентацией PowerPoint")
+            sha = hashlib.sha256()
+            with tmp_path.open("rb") as source:
+                while chunk := source.read(CHUNK):
+                    sha.update(chunk)
+            fingerprint = content_fingerprint(tmp_path, s.max_bytes)
+            title = (Path(filename).stem or "presentation")[:255]
+            drive_url = item.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+            async with _fingerprint_lock.hold(fingerprint):
+                if db.import_success(
+                    s.db_path,
+                    title=title,
+                    description=str(item.get("description") or ""),
+                    filename=filename,
+                    sha256=sha.hexdigest(),
+                    content_fingerprint=fingerprint,
+                    size=size,
+                    drive_file_id=file_id,
+                    drive_url=drive_url,
+                ):
+                    imported += 1
+                else:
+                    duplicates += 1
+        except ContentTooLargeError:
+            errors.append({"filename": filename, "error": "Распакованный файл превышает лимит"})
+        except (
+            DriveError,
+            OSError,
+            ValueError,
+            EOFError,
+            zipfile.BadZipFile,
+            RuntimeError,
+            zlib.error,
+        ) as e:
+            errors.append({"filename": filename, "error": str(e)})
+        finally:
+            if tmp_path:
+                tmp_path.unlink(missing_ok=True)
+
+    return {
+        "total": len(files),
+        "imported": imported,
+        "duplicates": duplicates,
+        "failed": len(errors),
+        "errors": errors,
+    }
 
 
 @app.post(
