@@ -5,8 +5,7 @@
 
 Скачайте из Google Drive две загрузки, которые «должны были» считаться одной
 презентацией, и запустите скрипт. Если отпечатки содержимого РАЗНЫЕ, в списке
-будет видно, какие части файла отличаются — их можно добавить в
-VOLATILE_PREFIXES / VOLATILE_NAMES в app/dedup.py.
+будет видно, какие части файла отличаются.
 """
 import hashlib
 import sys
@@ -39,12 +38,9 @@ def main() -> None:
         for n in diff:
             where = "только в первом" if n not in db_ else "только во втором" if n not in da else "содержимое разное"
             print(f"  {n}  — {where}")
-        print("\nЕсли это служебные части (меняются при каждом сохранении),")
-        print("добавьте их в VOLATILE_PREFIXES / VOLATILE_NAMES в app/dedup.py.")
     else:
         print("\nРазличий в содержимом нет: отличаются только служебные части и метаданные ZIP.")
-    ignored = [p for p in (a, b) if p]
-    print(f"\nИгнорируются как служебные: docProps/*, ppt/revisionInfo.xml (функция is_volatile)")
+    print("\nИз сравнения исключены docProps/*, ppt/revisionInfo.xml и настройки вида PowerPoint.")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import re
 import sqlite3
 import zipfile
@@ -18,14 +19,15 @@ from pydantic import BaseModel
 
 from . import db
 from .config import Settings, get_settings
-from .dedup import ContentTooLargeError, KeyedLock, content_fingerprint
-from .drive import Drive, DriveClient, DriveError, StubDrive
+from .dedup import ContentTooLargeError, KeyedLock, content_fingerprints
+from .drive import Drive, DriveClient, DriveError, StubDrive, file_link
 
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 ALLOWED_MIME = {PPTX_MIME, "application/octet-stream"}  # браузеры/Office иногда шлют octet-stream
 CHUNK = 1024 * 1024
 MAX_BATCH_FILES = 10
 _fingerprint_lock = KeyedLock()
+logger = logging.getLogger("uvicorn.error").getChild("drive_sync")
 ADMIN_RESPONSES = {
     401: {"description": "Отсутствует или неверен X-Admin-Token"},
     503: {"description": "Административный API отключён: ADMIN_TOKEN не настроен"},
@@ -38,6 +40,7 @@ class PreparedUpload:
     filename: str
     sha256: str
     fingerprint: str
+    legacy_fingerprint: str
     size: int
 
 
@@ -147,7 +150,11 @@ def get_drive() -> Drive:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.init_db(get_settings().db_path)
+    settings = get_settings()
+    db.init_db(settings.db_path)
+    if not settings.drive_stub and settings.google_drive_folder_id:
+        logger.info("Indexing Google Drive presentations before accepting uploads")
+        await _sync_drive(settings, get_drive())
     yield
 
 
@@ -211,13 +218,13 @@ async def _prepare_upload(file: UploadFile, s: Settings) -> PreparedUpload:
             raise HTTPException(400, "Файл повреждён или не является презентацией PowerPoint")
 
         try:
-            fingerprint = content_fingerprint(tmp_path, s.max_bytes)
+            fingerprint, legacy_fingerprint = content_fingerprints(tmp_path, s.max_bytes)
         except ContentTooLargeError as e:
             raise HTTPException(413, "Распакованный файл слишком большой") from e
         except (OSError, EOFError, zipfile.BadZipFile, RuntimeError, zlib.error) as e:
             raise HTTPException(400, "Файл повреждён или не является презентацией PowerPoint") from e
 
-        return PreparedUpload(tmp_path, filename, sha.hexdigest(), fingerprint, size)
+        return PreparedUpload(tmp_path, filename, sha.hexdigest(), fingerprint, legacy_fingerprint, size)
     except Exception:
         if tmp_path:
             tmp_path.unlink(missing_ok=True)
@@ -230,6 +237,14 @@ def _error_detail(error: HTTPException) -> str:
     if isinstance(error.detail, str):
         return error.detail
     return str(error.detail)
+
+
+def _find_duplicate(s: Settings, prepared: PreparedUpload) -> sqlite3.Row | None:
+    return (
+        db.find_success_by_normalized_fingerprint(s.db_path, prepared.fingerprint)
+        or db.find_success_by_fingerprint(s.db_path, prepared.legacy_fingerprint)
+        or db.find_success_by_hash(s.db_path, prepared.sha256)
+    )
 
 
 async def _store_prepared(
@@ -245,9 +260,7 @@ async def _store_prepared(
     retry_original_sha256: str | None = None,
 ) -> dict:
     async with _fingerprint_lock.hold(prepared.fingerprint):
-        dup = db.find_success_by_fingerprint(s.db_path, prepared.fingerprint)
-        if dup is None:
-            dup = db.find_success_by_hash(s.db_path, prepared.sha256)
+        dup = _find_duplicate(s, prepared)
         if dup:
             raise HTTPException(
                 409,
@@ -265,7 +278,8 @@ async def _store_prepared(
                 tags=tags,
                 filename=prepared.filename,
                 sha256=prepared.sha256,
-                content_fingerprint=prepared.fingerprint,
+                content_fingerprint=prepared.legacy_fingerprint,
+                normalized_fingerprint=prepared.fingerprint,
                 size=prepared.size,
                 presentation_id=presentation_id,
             )
@@ -277,7 +291,8 @@ async def _store_prepared(
                 retry_export_id,
                 sha256=prepared.sha256,
                 original_sha256=retry_original_sha256,
-                content_fingerprint=prepared.fingerprint,
+                content_fingerprint=prepared.legacy_fingerprint,
+                normalized_fingerprint=prepared.fingerprint,
                 size=prepared.size,
             ):
                 raise HTTPException(409, "Запись уже обрабатывается или отпечаток файла изменился")
@@ -289,7 +304,8 @@ async def _store_prepared(
                 _safe_name(title),
                 f"{description}\n\nТеги: {tags}".strip(),
                 PPTX_MIME,
-                app_properties={"backend_export_id": str(rec_id)},
+                app_properties={"backend_export_id": f"{rec_id}:{prepared.fingerprint}"},
+                legacy_retry_sha256=retry_original_sha256,
             )
         except DriveError as e:
             db.mark_failed(s.db_path, rec_id, str(e))
@@ -299,9 +315,7 @@ async def _store_prepared(
             db.mark_success(s.db_path, rec_id, info["id"], info["webViewLink"])
         except sqlite3.IntegrityError as e:
             db.mark_failed(s.db_path, rec_id, "duplicate (race)")
-            dup = db.find_success_by_fingerprint(s.db_path, prepared.fingerprint)
-            if dup is None:
-                dup = db.find_success_by_hash(s.db_path, prepared.sha256)
+            dup = _find_duplicate(s, prepared)
             if dup:
                 raise HTTPException(
                     409,
@@ -362,10 +376,14 @@ async def sync_drive(
     if s.drive_stub or not s.google_drive_folder_id:
         raise HTTPException(503, "Для синхронизации задайте Google Drive и GOOGLE_DRIVE_FOLDER_ID")
     try:
-        files = await drive.list_presentations()
+        return await _sync_drive(s, drive)
     except DriveError as e:
+        logger.error("Google Drive index: unable to list folder contents")
         raise HTTPException(502, "Не удалось получить список из Google Drive") from e
 
+
+async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
+    files = await drive.list_presentations()
     imported = 0
     duplicates = 0
     errors: list[dict[str, str]] = []
@@ -375,6 +393,14 @@ async def sync_drive(
         if not file_id:
             errors.append({"filename": filename, "error": "У файла отсутствует Google Drive ID"})
             continue
+        if checksum := item.get("sha256Checksum"):
+            existing = db.find_success_by_hash(s.db_path, checksum)
+            if (
+                existing and existing["normalized_fingerprint"] and existing["drive_url"]
+                and existing["drive_file_id"] == file_id
+            ):
+                duplicates += 1
+                continue
 
         tmp_path = None
         try:
@@ -387,9 +413,9 @@ async def sync_drive(
             with tmp_path.open("rb") as source:
                 while chunk := source.read(CHUNK):
                     sha.update(chunk)
-            fingerprint = content_fingerprint(tmp_path, s.max_bytes)
+            fingerprint, legacy_fingerprint = content_fingerprints(tmp_path, s.max_bytes)
             title = (Path(filename).stem or "presentation")[:255]
-            drive_url = item.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+            drive_url = item.get("webViewLink") or file_link(file_id)
             async with _fingerprint_lock.hold(fingerprint):
                 if db.import_success(
                     s.db_path,
@@ -397,7 +423,8 @@ async def sync_drive(
                     description=str(item.get("description") or ""),
                     filename=filename,
                     sha256=sha.hexdigest(),
-                    content_fingerprint=fingerprint,
+                    content_fingerprint=legacy_fingerprint,
+                    normalized_fingerprint=fingerprint,
                     size=size,
                     drive_file_id=file_id,
                     drive_url=drive_url,
@@ -421,13 +448,15 @@ async def sync_drive(
             if tmp_path:
                 tmp_path.unlink(missing_ok=True)
 
-    return {
-        "total": len(files),
-        "imported": imported,
-        "duplicates": duplicates,
-        "failed": len(errors),
-        "errors": errors,
-    }
+    logger.info(
+        "Google Drive index: total=%d imported=%d duplicates=%d failed=%d",
+        len(files), imported, duplicates, len(errors),
+    )
+    for error in errors:
+        logger.warning("Google Drive index skipped %r: %s", error["filename"], error["error"])
+    return DriveSyncResponse(
+        total=len(files), imported=imported, duplicates=duplicates, failed=len(errors), errors=errors,
+    )
 
 
 @app.post(
@@ -700,9 +729,9 @@ async def retry_export(
     prepared = await _prepare_upload(file, s)
     try:
         same_content = (
-            prepared.fingerprint == record["content_fingerprint"]
-            if record["content_fingerprint"] is not None
-            else prepared.sha256 == record["sha256"]
+            prepared.fingerprint == record["normalized_fingerprint"]
+            or prepared.legacy_fingerprint == record["content_fingerprint"]
+            or (record["content_fingerprint"] is None and prepared.sha256 == record["sha256"])
         )
         if not same_content:
             raise HTTPException(409, "Для повтора нужен файл с тем же содержимым")

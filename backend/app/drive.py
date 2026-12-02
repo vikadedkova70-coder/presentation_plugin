@@ -15,10 +15,15 @@ TOKEN_URI = "https://oauth2.googleapis.com/token"
 UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
 API_URL = "https://www.googleapis.com/drive/v3/files"
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+FOLDER_MIME = "application/vnd.google-apps.folder"
 
 
 class DriveError(Exception):
     """Любая ошибка при общении с Google Drive."""
+
+
+def file_link(file_id: str) -> str:
+    return f"https://drive.google.com/file/d/{file_id}/view"
 
 
 class Drive(Protocol):
@@ -29,6 +34,7 @@ class Drive(Protocol):
     async def upload(
         self, path: Path, name: str, description: str, mime: str,
         app_properties: dict[str, str] | None = None,
+        legacy_retry_sha256: str | None = None,
     ) -> dict: ...
 
 
@@ -41,6 +47,7 @@ class StubDrive:
     async def upload(
         self, path: Path, name: str, description: str, mime: str,
         app_properties: dict[str, str] | None = None,
+        legacy_retry_sha256: str | None = None,
     ) -> dict:
         export_id = (app_properties or {}).get("backend_export_id")
         if export_id and export_id in self._files:
@@ -109,26 +116,32 @@ class DriveClient:
         except Exception as e:
             raise DriveError(f"Drive auth error: {e!r}") from e
 
-    async def _find_by_export_id(self, auth: dict[str, str], export_id: str) -> dict | None:
+    async def _find_by_export_id(
+        self, auth: dict[str, str], export_id: str, *, sha256: str | None = None,
+    ) -> dict | None:
         timeout = httpx.Timeout(30.0, connect=10.0)
+        query = f"appProperties has {{ key='backend_export_id' and value='{export_id}' }} and trashed=false"
+        if self._folder_id:
+            folder_id = self._folder_id.replace("\\", "\\\\").replace("'", "\\'")
+            query += f" and '{folder_id}' in parents"
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.get(
                     API_URL,
                     params={
-                        "q": (
-                            "appProperties has { key='backend_export_id' "
-                            f"and value='{export_id}' }} and trashed=false"
-                        ),
+                        "q": query,
                         "supportsAllDrives": "true",
                         "includeItemsFromAllDrives": "true",
-                        "fields": "files(id,name,webViewLink)",
+                        "fields": "files(id,name,webViewLink,sha256Checksum)",
                     },
                     headers=auth,
                 )
                 response.raise_for_status()
-                files = response.json().get("files", [])
-                return files[0] if files else None
+                return next(
+                    (item for item in response.json().get("files", [])
+                     if sha256 is None or item.get("sha256Checksum") == sha256),
+                    None,
+                )
         except DriveError:
             raise
         except httpx.HTTPStatusError as e:
@@ -141,15 +154,21 @@ class DriveClient:
             raise DriveError("Не задана папка GOOGLE_DRIVE_FOLDER_ID")
         auth = await self._headers()
         folder_id = self._folder_id.replace("\\", "\\\\").replace("'", "\\'")
-        query = (
-            f"'{folder_id}' in parents and "
-            f"mimeType='{PPTX_MIME}' and trashed=false"
-        )
+        query = f"'{folder_id}' in parents and trashed=false and mimeType!='{FOLDER_MIME}'"
         files = []
         page_token = None
         timeout = httpx.Timeout(30.0, connect=10.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
+                folder_response = await client.get(
+                    f"{API_URL}/{self._folder_id}",
+                    params={"fields": "mimeType,trashed,driveId", "supportsAllDrives": "true"},
+                    headers=auth,
+                )
+                folder_response.raise_for_status()
+                folder = folder_response.json()
+                if folder.get("mimeType") != FOLDER_MIME or folder.get("trashed"):
+                    raise DriveError("GOOGLE_DRIVE_FOLDER_ID должен указывать на доступную папку")
                 while True:
                     params = {
                         "q": query,
@@ -157,16 +176,26 @@ class DriveClient:
                         "supportsAllDrives": "true",
                         "includeItemsFromAllDrives": "true",
                         "fields": (
-                            "nextPageToken,files(id,name,mimeType,webViewLink,"
-                            "description,size)"
+                            "nextPageToken,incompleteSearch,files(id,name,mimeType,webViewLink,"
+                            "description,sha256Checksum)"
                         ),
                     }
+                    if drive_id := folder.get("driveId"):
+                        params.update(corpora="drive", driveId=drive_id)
                     if page_token:
                         params["pageToken"] = page_token
                     response = await client.get(API_URL, params=params, headers=auth)
                     response.raise_for_status()
                     result = response.json()
-                    files.extend(result.get("files", []))
+                    if result.get("incompleteSearch"):
+                        raise DriveError("Google Drive вернул неполный список файлов")
+                    for item in result.get("files", []):
+                        mime = item.get("mimeType", "")
+                        if mime == PPTX_MIME or (
+                            not mime.startswith("application/vnd.google-apps.")
+                            and item.get("name", "").lower().endswith(".pptx")
+                        ):
+                            files.append(item)
                     page_token = result.get("nextPageToken")
                     if not page_token:
                         return files
@@ -238,6 +267,7 @@ class DriveClient:
     async def upload(
         self, path: Path, name: str, description: str, mime: str,
         app_properties: dict[str, str] | None = None,
+        legacy_retry_sha256: str | None = None,
     ) -> dict:
         size = path.stat().st_size
         metadata = {"name": name, "description": description}
@@ -251,9 +281,14 @@ class DriveClient:
             auth = await self._headers()
             if export_id:
                 existing = await self._find_by_export_id(auth, export_id)
+                if existing is None and legacy_retry_sha256:
+                    existing = await self._find_by_export_id(
+                        auth, export_id.partition(":")[0], sha256=legacy_retry_sha256,
+                    )
                 if existing:
                     if self._make_public:
                         await self._ensure_public(auth, existing["id"])
+                    existing["webViewLink"] = existing.get("webViewLink") or file_link(existing["id"])
                     return existing
             async with httpx.AsyncClient(timeout=timeout) as client:
                 init = await client.post(
@@ -281,6 +316,7 @@ class DriveClient:
                 )
                 put.raise_for_status()
                 info = put.json()
+                info["webViewLink"] = info.get("webViewLink") or file_link(info["id"])
 
                 if self._make_public:
                     await self._ensure_public(auth, info["id"])

@@ -30,7 +30,7 @@ class FakeDrive:
         self.presentations = []
         self.presentation_bytes = {}
 
-    async def upload(self, path, name, description, mime, app_properties=None):
+    async def upload(self, path, name, description, mime, app_properties=None, legacy_retry_sha256=None):
         assert path.exists()
         export_id = (app_properties or {}).get("backend_export_id")
         if export_id in self.files:

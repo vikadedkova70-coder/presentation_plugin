@@ -18,6 +18,7 @@ from typing import AsyncIterator
 
 VOLATILE_PREFIXES = ("docProps/",)
 VOLATILE_NAMES = frozenset({"ppt/revisionInfo.xml"})
+VIEW_PARTS = frozenset({"ppt/viewProps.xml", "ppt/_rels/viewProps.xml.rels"})
 
 READ_CHUNK = 1024 * 1024
 
@@ -27,16 +28,16 @@ class ContentTooLargeError(Exception):
 
 
 def is_volatile(name: str) -> bool:
-    return name.startswith(VOLATILE_PREFIXES) or name in VOLATILE_NAMES
+    return name.startswith(VOLATILE_PREFIXES) or name in VOLATILE_NAMES or name in VIEW_PARTS
 
 
-def part_digests(path: Path, max_uncompressed: int) -> dict[str, str]:
+def part_digests(path: Path, max_uncompressed: int, *, include_view: bool = False) -> dict[str, str]:
     """{имя части: sha256 распакованных данных} для всех НЕ служебных частей."""
     result: dict[str, str] = {}
     total = 0
     with zipfile.ZipFile(path) as z:
         for info in z.infolist():
-            if info.is_dir() or is_volatile(info.filename):
+            if info.is_dir() or (is_volatile(info.filename) and not (include_view and info.filename in VIEW_PARTS)):
                 continue
             h = hashlib.sha256()
             with z.open(info) as f:
@@ -49,9 +50,7 @@ def part_digests(path: Path, max_uncompressed: int) -> dict[str, str]:
     return result
 
 
-def content_fingerprint(path: Path, max_uncompressed: int) -> str:
-    """Отпечаток содержимого презентации (не зависит от метаданных ZIP и docProps)."""
-    digests = part_digests(path, max_uncompressed)
+def _fingerprint(digests: dict[str, str]) -> str:
     h = hashlib.sha256()
     for name in sorted(digests):
         h.update(name.encode("utf-8"))
@@ -59,6 +58,17 @@ def content_fingerprint(path: Path, max_uncompressed: int) -> str:
         h.update(digests[name].encode("ascii"))
         h.update(b"\n")
     return h.hexdigest()
+
+
+def content_fingerprint(path: Path, max_uncompressed: int) -> str:
+    return _fingerprint(part_digests(path, max_uncompressed))
+
+
+def content_fingerprints(path: Path, max_uncompressed: int) -> tuple[str, str]:
+    """Текущий и прежний отпечатки за одно чтение ZIP."""
+    digests = part_digests(path, max_uncompressed, include_view=True)
+    normalized = {name: digest for name, digest in digests.items() if name not in VIEW_PARTS}
+    return _fingerprint(normalized), _fingerprint(digests)
 
 
 class KeyedLock:

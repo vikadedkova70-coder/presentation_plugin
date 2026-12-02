@@ -31,11 +31,12 @@ Swagger: http://localhost:8000/docs
 в клиентский плагин. Папки и permissions API не предоставляются: используется серверная папка
 `GOOGLE_DRIVE_FOLDER_ID`, пока не согласована безопасная пользовательская авторизация.
 
-Новые загрузки сохраняются в SQLite и автоматически участвуют в проверке дублей. Файлы, которые
-уже лежали в Google Drive до появления записи в SQLite, нужно один раз импортировать запросом
-`POST /api/exports/sync-drive`. Он сканирует только настроенную папку, скачивает каждый `.pptx`
-для вычисления отпечатка и безопасно пропускает повторы; повторный запуск допустим. Импорт доступен
-только с `X-Admin-Token` и не выполняется автоматически при старте сервера.
+При `DRIVE_STUB=false` и заданном `GOOGLE_DRIVE_FOLDER_ID` сервер при каждом старте индексирует
+`.pptx` непосредственно в этой папке перед приёмом запросов. При первом запуске скачивает ещё не
+проиндексированные файлы, добавляет их метаданные в SQLite и дополняет прежние записи новым
+отпечатком. При совпадении Drive ID и контрольной суммы повторное скачивание не требуется.
+Для импорта файлов, добавленных во время работы сервера, администратор может вызвать
+`POST /api/exports/sync-drive` с `X-Admin-Token`.
 
 Ответ `201` одиночной загрузки содержит `id`, `presentation_id`, `version_number`, `is_active`,
 `title`, `status`, `sha256`, `drive_file_id` и `drive_url`. Batch отвечает `201` при полном успехе
@@ -44,7 +45,7 @@ Swagger: http://localhost:8000/docs
 | Код | Причина |
 |---|---|
 | 400 | пустой файл / не похож на PowerPoint |
-| 409 | дубликат по отпечатку частей PPTX (старые записи проверяются по SHA-256); в `detail.drive_url` ссылка на существующий файл |
+| 409 | дубликат по отпечатку частей PPTX или SHA-256; в `detail.drive_url` ссылка на существующий файл |
 | 413 | файл больше `MAX_UPLOAD_MB` |
 | 415 | не `.pptx` или неверный MIME |
 | 422 | не заполнено название |
@@ -69,12 +70,13 @@ docker build -t slidoteka-api . && docker run -p 8000:8000 --env-file .env slido
 
 ### Проверка и импорт на VPS
 
-После SSH-подключения проверьте, что API запущен и база есть в volume:
+После деплоя проверьте итог автоматического импорта и количество записей прямо в SQLite:
 
 ```bash
 cd /opt/slidoteka/backend
 docker compose ps
-docker compose exec -T api python -c "import sqlite3; c=sqlite3.connect('/data/slidoteka.db'); print(c.execute('SELECT status, COUNT(*) FROM exports GROUP BY status').fetchall())"
+docker compose logs --tail=100 api
+docker compose exec -T api python -c "import sqlite3; c=sqlite3.connect('file:/data/slidoteka.db?mode=ro', uri=True); print(c.execute('SELECT status, COUNT(*) FROM exports GROUP BY status').fetchall())"
 ls -l data/slidoteka.db
 ```
 
@@ -82,7 +84,7 @@ ls -l data/slidoteka.db
 `docker compose restart api`; строки и количества должны совпасть. Перезапуск кратковременно
 прервёт API.
 
-Для первого импорта старых файлов из Google Drive задайте токен в текущей SSH-сессии и вызовите
+Для повторной синхронизации без перезапуска задайте токен в текущей SSH-сессии и вызовите
 защищённый маршрут с доменом из `.env`:
 
 ```bash
@@ -91,10 +93,10 @@ curl -fsS -X POST -H "X-Admin-Token: ${ADMIN_TOKEN}" https://<DOMAIN>/api/export
 unset ADMIN_TOKEN
 ```
 
-Ответ содержит `imported`, `duplicates` и `failed`. Проверьте записи в журнале через
-`GET /api/exports?status=success` с тем же заголовком. Не присылайте токен, `.env`, SSH-ключ или
-вывод, содержащий секреты. В репозитории нет доступа к VPS, поэтому фактическое состояние Hostkey
-проверяется этими командами на самом сервере.
+Ответ содержит `imported`, `duplicates` и `failed`. Список презентаций доступен в Swagger
+`https://<DOMAIN>/docs` через `GET /api/exports` с фильтром `status=success` и заголовком
+`X-Admin-Token`. При первом старте API будет готов после сканирования папки. Если Google Drive
+не отдаёт список файлов, Compose повторит запуск. Ошибки отдельных файлов видны в логах API.
 
 ## Деплой на VPS (Docker Compose + Caddy, HTTPS автоматически)
 ```bash

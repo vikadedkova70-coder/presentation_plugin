@@ -1,9 +1,16 @@
+import asyncio
+import hashlib
 import io
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 from conftest import make_pptx
+from fastapi.testclient import TestClient
+
+from app import db, main
 from app.config import get_settings
+from app.drive import DriveClient, FOLDER_MIME
 from app.main import app
 
 PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -80,6 +87,35 @@ def test_sync_drive_imports_existing_files_and_is_idempotent(client, fake_drive)
         app.dependency_overrides.pop(get_settings, None)
 
 
+def test_drive_lists_shared_folder_pages_and_recognizes_pptx_by_extension(monkeypatch):
+    def handle(request):
+        if request.url.path.endswith("/folder"):
+            return httpx.Response(200, json={"mimeType": FOLDER_MIME, "driveId": "shared"})
+
+        params = request.url.params
+        assert "'folder' in parents" in params["q"]
+        assert params["corpora"] == "drive"
+        assert params["driveId"] == "shared"
+        assert params["supportsAllDrives"] == "true"
+        if params.get("pageToken") == "page-2":
+            return httpx.Response(200, json={"files": [
+                {"id": "second", "name": "second.PPTX", "mimeType": "application/octet-stream"},
+                {"id": "slides", "name": "slides.pptx", "mimeType": "application/vnd.google-apps.presentation"},
+            ]})
+        return httpx.Response(200, json={
+            "nextPageToken": "page-2",
+            "files": [{"id": "first", "name": "first.pptx", "mimeType": PPTX}],
+        })
+
+    client_type = httpx.AsyncClient
+    transport = httpx.MockTransport(handle)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client_type(transport=transport, **kwargs))
+    credentials = type("Credentials", (), {"valid": True, "token": "test"})()
+    drive = DriveClient(credentials, "folder", make_public=False)
+    result = asyncio.run(drive.list_presentations())
+    assert [item["id"] for item in result] == ["first", "second"]
+
+
 def test_concurrent_duplicate_returns_one_success_and_one_link(client, fake_drive):
     fake_drive.delay = 0.05
     data = make_pptx("concurrent")
@@ -92,12 +128,13 @@ def test_concurrent_duplicate_returns_one_success_and_one_link(client, fake_driv
     assert fake_drive.calls == 1
 
 
-def make_resaved_pptx(slide_text, core_props, *, reverse=False):
+def make_resaved_pptx(slide_text, core_props, *, reverse=False, last_view="sldView"):
     parts = [
         ("[Content_Types].xml", "<Types/>"),
         ("ppt/presentation.xml", "<p/>"),
         ("ppt/slides/slide1.xml", f"<s>{slide_text}</s>"),
         ("docProps/core.xml", f"<core>{core_props}</core>"),
+        ("ppt/viewProps.xml", f'<viewPr lastView="{last_view}"/>'),
     ]
     if reverse:
         parts.reverse()
@@ -113,7 +150,7 @@ def make_resaved_pptx(slide_text, core_props, *, reverse=False):
 
 def test_resaved_presentation_returns_409_with_existing_link(client, fake_drive):
     original = make_resaved_pptx("same slides", "first save")
-    resaved = make_resaved_pptx("same slides", "second save", reverse=True)
+    resaved = make_resaved_pptx("same slides", "second save", reverse=True, last_view="sldSorterView")
     assert original != resaved
 
     first = post(client, original)
@@ -123,6 +160,60 @@ def test_resaved_presentation_returns_409_with_existing_link(client, fake_drive)
     assert second.status_code == 409
     assert second.json()["detail"]["drive_url"] == first.json()["drive_url"]
     assert fake_drive.calls == 1
+
+
+def test_drive_files_are_indexed_on_startup_and_dedup_survives_restart(tmp_path, fake_drive, monkeypatch):
+    settings = get_settings().model_copy(update={
+        "db_path": str(tmp_path / "persistent.db"),
+        "drive_stub": False,
+        "google_drive_folder_id": "test-folder",
+    })
+    app.dependency_overrides[get_settings] = lambda: settings
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "get_drive", lambda: fake_drive)
+
+    legacy_data = make_resaved_pptx("legacy slide", "original")
+    drive_data = make_resaved_pptx("pre-existing slide", "original")
+    fake_drive.presentation_bytes.update(legacy=legacy_data, existing=drive_data)
+    for file_id, data in fake_drive.presentation_bytes.items():
+        fake_drive.presentations.append({
+            "id": file_id,
+            "name": f"{file_id}.pptx",
+            "sha256Checksum": hashlib.sha256(data).hexdigest(),
+        })
+
+    db.init_db(settings.db_path)
+    legacy_id = db.create_pending(
+        settings.db_path, title="Original title", description="Original description", tags="old",
+        filename="legacy.pptx", sha256=hashlib.sha256(legacy_data).hexdigest(),
+        content_fingerprint=None, size=len(legacy_data),
+    )
+    legacy_url = "https://drive.example/legacy"
+    db.mark_success(settings.db_path, legacy_id, "legacy", legacy_url)
+
+    with TestClient(app) as client:
+        items = client.get("/api/exports?status=success", headers=ADMIN).json()["items"]
+        assert {item["title"] for item in items} == {"Original title", "existing"}
+        new_data = make_resaved_pptx("uploaded slide", "original")
+        created = post(client, new_data)
+        assert created.status_code == 201
+
+    # Known files carry a matching Drive checksum and should not be downloaded again.
+    fake_drive.presentation_bytes.clear()
+    with TestClient(app) as client:
+        for slide, url in (
+            ("legacy slide", legacy_url),
+            ("pre-existing slide", "https://drive.google.com/file/d/existing/view"),
+            ("uploaded slide", created.json()["drive_url"]),
+        ):
+            reopened = make_resaved_pptx(slide, "reopened", reverse=True, last_view="sldSorterView")
+            duplicate = post(client, reopened, title="A different title")
+            assert duplicate.status_code == 409
+            assert duplicate.json()["detail"]["drive_url"] == url
+
+        assert post(client, make_resaved_pptx("changed slide", "reopened")).status_code == 201
+
+    assert fake_drive.calls == 2
 
 
 def test_changed_slide_content_is_not_a_duplicate(client, fake_drive):

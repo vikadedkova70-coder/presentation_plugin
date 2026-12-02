@@ -99,6 +99,14 @@ docker compose logs --tail=100 api caddy
 Compose сохраняет базу SQLite в `backend/data`. Проверьте HTTPS и загрузку в Google Drive до выдачи
 манифеста `https://slides.example.com/manifest.xml` пользователям.
 
+После пуша в `main` workflow пересоздаёт API с тем же каталогом `backend/data`. При старте
+сервер читает `.pptx` из `GOOGLE_DRIVE_FOLDER_ID`, добавляет недостающие записи в базу и
+обновляет отпечатки уже известных презентаций. Первый запуск может занять время на загрузку
+файлов. Проверьте, что `/health` отвечает `200`, а в `docker compose logs --tail=100 api`
+появилась строка `Google Drive index: total=… imported=… duplicates=… failed=…`. Чтобы увидеть
+записи после импорта, откройте Swagger `/docs` и выполните `GET /api/exports` с `status=success`
+и `X-Admin-Token`. [Команды для просмотра SQLite и сценарий демонстрации](../backend/README.md#проверка-и-импорт-на-vps)
+
 ## Обновление и резервная копия
 
 После того как изменения закоммичены и отправлены в репозиторий, на сервере:
