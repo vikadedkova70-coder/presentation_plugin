@@ -11,14 +11,34 @@
 """
 import asyncio
 import hashlib
+import re
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
+from xml.etree import ElementTree as ET
 
 VOLATILE_PREFIXES = ("docProps/",)
 VOLATILE_NAMES = frozenset({"ppt/revisionInfo.xml"})
 VIEW_PARTS = frozenset({"ppt/viewProps.xml", "ppt/_rels/viewProps.xml.rels"})
+FINGERPRINT_VERSION = 3
+DRAWING_PART = re.compile(
+    r"ppt/(?:slides/slide|slideLayouts/slideLayout|slideMasters/slideMaster|"
+    r"notesSlides/notesSlide|notesMasters/notesMaster|handoutMasters/handoutMaster)[0-9]+\.xml\Z"
+)
+PRESENTATION = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+POWERPOINT_2010 = "{http://schemas.microsoft.com/office/powerpoint/2010/main}"
+SHAPE_CREATION_ID = "{http://schemas.microsoft.com/office/drawing/2014/main}creationId"
+SLIDE_EDITOR_IDS = {POWERPOINT_2010 + "creationId", POWERPOINT_2010 + "modId"}
+DRAWING_ROOTS = {PRESENTATION + name for name in (
+    "sld", "sldLayout", "sldMaster", "notes", "notesMaster", "handoutMaster",
+)}
+EXTENSIONS = {PRESENTATION + "ext", DRAWING + "ext"}
+EXTENSION_LISTS = {PRESENTATION + "extLst", DRAWING + "extLst"}
+BUILTIN_FIELD = re.compile(r"(?:slidenum|datetime(?:[1-9]|1[0-3]|FigureOut)?)\Z", re.IGNORECASE)
+PROOFING_ATTRIBUTES = {"dirty", "err", "smtClean"}
+LANGUAGE_ATTRIBUTES = {"lang", "altLang"}
 
 READ_CHUNK = 1024 * 1024
 
@@ -31,23 +51,107 @@ def is_volatile(name: str) -> bool:
     return name.startswith(VOLATILE_PREFIXES) or name in VOLATILE_NAMES or name in VIEW_PARTS
 
 
-def part_digests(path: Path, max_uncompressed: int, *, include_view: bool = False) -> dict[str, str]:
-    """{имя части: sha256 распакованных данных} для всех НЕ служебных частей."""
+class _DrawingTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ET.ParseError("DTD is not supported in presentation XML")
+
+
+def _remove_editor_ids(root: ET.Element, *, preserve_shape_ids: bool) -> None:
+    parents = {child: parent for parent in root.iter() for child in parent}
+    shape_references = {
+        value.casefold()
+        for element in root.iter()
+        if element.tag != SHAPE_CREATION_ID
+        for value in element.attrib.values()
+        if value.startswith("{")
+    }
+    for element, extension in parents.items():
+        if extension.tag not in EXTENSIONS or len(element) or (element.text or "").strip():
+            continue
+        ignorable_shape_id = (
+            element.tag == SHAPE_CREATION_ID and not preserve_shape_ids
+            and element.get("id", "").casefold() not in shape_references
+        )
+        if element.tag not in SLIDE_EDITOR_IDS and not ignorable_shape_id:
+            continue
+        extension.remove(element)
+        if len(extension) == 0 and set(extension.attrib) <= {"uri"} and not (extension.text or "").strip():
+            extension_list = parents.get(extension)
+            if extension_list is not None and extension_list.tag in EXTENSION_LISTS:
+                extension_list.remove(extension)
+                if len(extension_list) == 0 and not extension_list.attrib and not (extension_list.text or "").strip():
+                    parents[extension_list].remove(extension_list)
+
+
+def _normalize_drawing_part(data: bytes, *, preserve_shape_ids: bool) -> bytes:
+    try:
+        root = ET.fromstring(data, parser=ET.XMLParser(target=_DrawingTreeBuilder()))
+    except (ET.ParseError, LookupError):
+        return data
+    if root.tag not in DRAWING_ROOTS:
+        return data
+
+    _remove_editor_ids(root, preserve_shape_ids=preserve_shape_ids)
+    for field in root.iter(DRAWING + "fld"):
+        if BUILTIN_FIELD.fullmatch(field.get("type", "")):
+            field.attrib.pop("id", None)
+
+    for paragraph in root.iter(DRAWING + "p"):
+        for run in paragraph.findall(DRAWING + "r"):
+            properties = run.find(DRAWING + "rPr")
+            if properties is None:
+                continue
+            text = (run.findtext(DRAWING + "t") or "").strip()
+            ignored = PROOFING_ATTRIBUTES
+            if text.isascii() and text.isdecimal():
+                ignored = PROOFING_ATTRIBUTES | LANGUAGE_ATTRIBUTES
+            for name in ignored:
+                properties.attrib.pop(name, None)
+            if not properties.attrib and len(properties) == 0:
+                run.remove(properties)
+
+        end = paragraph.find(DRAWING + "endParaRPr")
+        if end is not None:
+            for name in PROOFING_ATTRIBUTES | LANGUAGE_ATTRIBUTES:
+                end.attrib.pop(name, None)
+            if not end.attrib and len(end) == 0:
+                paragraph.remove(end)
+
+    return ET.tostring(root, encoding="utf-8")
+
+
+def _part_digests(
+    path: Path, max_uncompressed: int, *, include_view: bool = False, normalize_drawings: bool = False,
+) -> tuple[dict[str, str], dict[str, str]]:
     result: dict[str, str] = {}
+    adjusted: dict[str, str] = {}
     total = 0
     with zipfile.ZipFile(path) as z:
+        # Modern PowerPoint comments can point to shapes in a different part.
+        preserve_shape_ids = any(name.lower().startswith("ppt/comments/") for name in z.namelist())
         for info in z.infolist():
             if info.is_dir() or (is_volatile(info.filename) and not (include_view and info.filename in VIEW_PARTS)):
                 continue
             h = hashlib.sha256()
+            xml = bytearray() if normalize_drawings and DRAWING_PART.fullmatch(info.filename) else None
             with z.open(info) as f:
                 while chunk := f.read(READ_CHUNK):
                     total += len(chunk)
                     if total > max_uncompressed:
                         raise ContentTooLargeError
                     h.update(chunk)
+                    if xml is not None:
+                        xml.extend(chunk)
             result[info.filename] = h.hexdigest()
-    return result
+            if xml is not None:
+                normalized = _normalize_drawing_part(bytes(xml), preserve_shape_ids=preserve_shape_ids)
+                adjusted[info.filename] = hashlib.sha256(normalized).hexdigest()
+    return result, adjusted
+
+
+def part_digests(path: Path, max_uncompressed: int) -> dict[str, str]:
+    """Хэши распакованных частей для диагностики различий."""
+    return _part_digests(path, max_uncompressed)[0]
 
 
 def _fingerprint(digests: dict[str, str]) -> str:
@@ -61,13 +165,14 @@ def _fingerprint(digests: dict[str, str]) -> str:
 
 
 def content_fingerprint(path: Path, max_uncompressed: int) -> str:
-    return _fingerprint(part_digests(path, max_uncompressed))
+    return content_fingerprints(path, max_uncompressed)[0]
 
 
 def content_fingerprints(path: Path, max_uncompressed: int) -> tuple[str, str]:
     """Текущий и прежний отпечатки за одно чтение ZIP."""
-    digests = part_digests(path, max_uncompressed, include_view=True)
+    digests, adjusted = _part_digests(path, max_uncompressed, include_view=True, normalize_drawings=True)
     normalized = {name: digest for name, digest in digests.items() if name not in VIEW_PARTS}
+    normalized.update(adjusted)
     return _fingerprint(normalized), _fingerprint(digests)
 
 

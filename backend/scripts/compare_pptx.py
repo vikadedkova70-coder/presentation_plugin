@@ -34,13 +34,13 @@ def main() -> None:
     da, db_ = part_digests(a, BIG), part_digests(b, BIG)
     diff = sorted(n for n in set(da) | set(db_) if da.get(n) != db_.get(n))
     if diff:
-        print("\nЧасти, которые отличаются (не служебные):")
+        print("\nЧасти, чьи байты различаются:")
         for n in diff:
             where = "только в первом" if n not in db_ else "только во втором" if n not in da else "содержимое разное"
             print(f"  {n}  — {where}")
     else:
         print("\nРазличий в содержимом нет: отличаются только служебные части и метаданные ZIP.")
-    print("\nИз сравнения исключены docProps/*, ppt/revisionInfo.xml и настройки вида PowerPoint.")
+    print("\nОтпечаток учитывает нормализацию служебных частей и редакторских пометок в слайдах.")
 
 
 if __name__ == "__main__":

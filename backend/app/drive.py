@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from typing import AsyncIterator, Protocol
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -9,6 +10,7 @@ from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials as OAuthCredentials
 
 from .config import Settings
+from .naming import title_from_filename, title_key
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 TOKEN_URI = "https://oauth2.googleapis.com/token"
@@ -22,12 +24,18 @@ class DriveError(Exception):
     """Любая ошибка при общении с Google Drive."""
 
 
+class DriveNameConflict(DriveError):
+    """Имя уже занято файлом в целевой папке."""
+
+
 def file_link(file_id: str) -> str:
     return f"https://drive.google.com/file/d/{file_id}/view"
 
 
 class Drive(Protocol):
     async def list_presentations(self) -> list[dict]: ...
+
+    async def file_available(self, file_id: str) -> bool: ...
 
     async def download(self, file_id: str, path: Path, max_bytes: int) -> int: ...
 
@@ -60,6 +68,9 @@ class StubDrive:
 
     async def list_presentations(self) -> list[dict]:
         return []
+
+    async def file_available(self, file_id: str) -> bool:
+        return any(item["id"] == file_id for item in self._files.values())
 
     async def download(self, file_id: str, path: Path, max_bytes: int) -> int:
         raise DriveError("Google Drive is disabled")
@@ -204,6 +215,24 @@ class DriveClient:
         except (httpx.HTTPError, ValueError) as e:
             raise DriveError(f"Drive network/protocol error: {e!r}") from e
 
+    async def file_available(self, file_id: str) -> bool:
+        auth = await self._headers()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(
+                    f"{API_URL}/{quote(file_id, safe='')}",
+                    params={"fields": "trashed", "supportsAllDrives": "true"},
+                    headers=auth,
+                )
+                if response.status_code == 404:
+                    return False
+                response.raise_for_status()
+                return not response.json().get("trashed", False)
+        except httpx.HTTPStatusError as e:
+            raise DriveError(f"Drive file availability check returned HTTP {e.response.status_code}") from e
+        except (httpx.HTTPError, ValueError) as e:
+            raise DriveError("Не удалось проверить доступность файла в Google Drive") from e
+
     async def download(self, file_id: str, path: Path, max_bytes: int) -> int:
         auth = await self._headers()
         timeout = httpx.Timeout(600.0, connect=10.0)
@@ -290,6 +319,13 @@ class DriveClient:
                         await self._ensure_public(auth, existing["id"])
                     existing["webViewLink"] = existing.get("webViewLink") or file_link(existing["id"])
                     return existing
+            if self._folder_id:
+                key = title_key(title_from_filename(name))
+                if any(
+                    title_key(title_from_filename(item["name"])) == key
+                    for item in await self.list_presentations() if item.get("name")
+                ):
+                    raise DriveNameConflict(name)
             async with httpx.AsyncClient(timeout=timeout) as client:
                 init = await client.post(
                     UPLOAD_URL,

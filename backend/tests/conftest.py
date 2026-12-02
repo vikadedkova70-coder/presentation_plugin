@@ -29,6 +29,8 @@ class FakeDrive:
         self.files = {}
         self.presentations = []
         self.presentation_bytes = {}
+        self.unavailable_files = set()
+        self.fail_availability_check = False
 
     async def upload(self, path, name, description, mime, app_properties=None, legacy_retry_sha256=None):
         assert path.exists()
@@ -49,6 +51,11 @@ class FakeDrive:
 
     async def list_presentations(self):
         return self.presentations
+
+    async def file_available(self, file_id):
+        if self.fail_availability_check:
+            raise DriveError("availability check failed")
+        return file_id not in self.unavailable_files
 
     async def download(self, file_id, path, max_bytes):
         content = self.presentation_bytes[file_id]

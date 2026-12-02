@@ -90,6 +90,7 @@ def test_init_db_migrates_existing_exports_table(tmp_path):
     assert record["is_active"] == 1
     assert record["retry_count"] == 0
     assert record["content_fingerprint"] is None
+    assert db.find_success_by_title(str(path), "legacy")["id"] == record["id"]
     assert db.prepare_retry(
         str(path),
         2,

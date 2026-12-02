@@ -20,7 +20,7 @@ Swagger: http://localhost:8000/docs
 | GET | `/health` | проверка живости |
 | POST | `/api/exports` | multipart: `title`*, `description`, `tags` (через запятую), `file`* (.pptx) |
 | POST | `/api/exports/batch` | multipart: повторяющиеся `files`, общие `description` и `tags`; до 10 файлов и `MAX_UPLOAD_MB` суммарно |
-| GET | `/api/exports?limit=100&offset=0&status=success` | страница журнала; требует `X-Admin-Token` |
+| GET | `/api/exports?limit=100&offset=0` | журнал. `available_only=true` показывает доступные файлы. Требует `X-Admin-Token` |
 | POST | `/api/exports/sync-drive` | импорт существующих `.pptx` из `GOOGLE_DRIVE_FOLDER_ID` в SQLite; требует `X-Admin-Token` |
 | POST | `/api/exports/{id}/versions` | загрузить следующую версию; требует `X-Admin-Token` |
 | GET | `/api/exports/{id}/versions` | список версий; требует `X-Admin-Token` |
@@ -38,6 +38,26 @@ Swagger: http://localhost:8000/docs
 Для импорта файлов, добавленных во время работы сервера, администратор может вызвать
 `POST /api/exports/sync-drive` с `X-Admin-Token`.
 
+Раз в минуту сервер сверяет доступность записей с Google Drive. Перед ответом `409` он также
+проверяет конкретный файл. Если файл в корзине или Drive отвечает `404`, запись получает дату
+`drive_unavailable_at` и больше не блокирует повторную загрузку. `404` также может означать потерю
+доступа. Другие ошибки Drive оставляют запись в прежнем состоянии.
+
+Для дедупликации сервер сравнивает SHA-256 исходных байтов и отпечаток распакованных частей PPTX.
+В XML слайдов нормализуются пометки правописания, язык числовых фрагментов и язык конца абзаца.
+Случайные идентификаторы PowerPoint при независимом создании слайдов, макетов и образцов также
+нормализуются. Если идентификатор фигуры используется связью или может использоваться
+комментарием, его значение сохраняется в сравнении. Изменения текста, расположения,
+оформления, заметок, тем и медиа меняют отпечаток. Название и размер файла хранятся как
+метаданные. После изменения алгоритма сервер пересчитывает отпечатки доступных презентаций
+в настроенной папке при следующем запуске.
+
+У каждой новой презентации должно быть свободное название. Сравнение учитывает имя,
+подготовленное для Drive, без учёта регистра и повторяющихся пробелов. При совпадении
+содержимого сервер возвращает ссылку на найденную презентацию. Если совпало только название,
+экспорт отклоняется с `TITLE_CONFLICT`. Для пакетной загрузки название берётся из имени файла.
+Новым версиям API добавляет суффикс `(версия N)`. Администратор может передать своё название.
+
 Ответ `201` одиночной загрузки содержит `id`, `presentation_id`, `version_number`, `is_active`,
 `title`, `status`, `sha256`, `drive_file_id` и `drive_url`. Batch отвечает `201` при полном успехе
 или `207` с результатом каждого файла при частичных ошибках/дубликатах.
@@ -45,7 +65,7 @@ Swagger: http://localhost:8000/docs
 | Код | Причина |
 |---|---|
 | 400 | пустой файл / не похож на PowerPoint |
-| 409 | дубликат по отпечатку частей PPTX или SHA-256; в `detail.drive_url` ссылка на существующий файл |
+| 409 | совпало содержимое (`detail.drive_url`) или занято название (`detail.code=TITLE_CONFLICT`) |
 | 413 | файл больше `MAX_UPLOAD_MB` |
 | 415 | не `.pptx` или неверный MIME |
 | 422 | не заполнено название |
@@ -76,7 +96,7 @@ docker build -t slidoteka-api . && docker run -p 8000:8000 --env-file .env slido
 cd /opt/slidoteka/backend
 docker compose ps
 docker compose logs --tail=100 api
-docker compose exec -T api python -c "import sqlite3; c=sqlite3.connect('file:/data/slidoteka.db?mode=ro', uri=True); print(c.execute('SELECT status, COUNT(*) FROM exports GROUP BY status').fetchall())"
+docker compose exec -T api python -c "import sqlite3; c=sqlite3.connect('file:/data/slidoteka.db?mode=ro', uri=True); print(c.execute(\"SELECT COUNT(*) FROM exports WHERE status='success' AND drive_unavailable_at IS NULL\").fetchone()[0])"
 ls -l data/slidoteka.db
 ```
 
@@ -93,10 +113,13 @@ curl -fsS -X POST -H "X-Admin-Token: ${ADMIN_TOKEN}" https://<DOMAIN>/api/export
 unset ADMIN_TOKEN
 ```
 
-Ответ содержит `imported`, `duplicates` и `failed`. Список презентаций доступен в Swagger
-`https://<DOMAIN>/docs` через `GET /api/exports` с фильтром `status=success` и заголовком
+Ответ содержит `imported`, `duplicates`, `unavailable` и `failed`. Список презентаций доступен
+в Swagger `https://<DOMAIN>/docs` через `GET /api/exports` с `available_only=true` и заголовком
 `X-Admin-Token`. При первом старте API будет готов после сканирования папки. Если Google Drive
 не отдаёт список файлов, Compose повторит запуск. Ошибки отдельных файлов видны в логах API.
+
+Поле `total` с фильтром `available_only=true` показывает число доступных записей. ID проставляются
+последовательно за всё время работы и сохраняются у недоступных файлов для истории.
 
 ## Деплой на VPS (Docker Compose + Caddy, HTTPS автоматически)
 ```bash

@@ -3,16 +3,23 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Iterator
 
+from .dedup import FINGERPRINT_VERSION
+from .naming import title_key
+
+AVAILABLE = "status='success' AND drive_unavailable_at IS NULL"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS exports (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     title         TEXT NOT NULL,
+    title_key     TEXT,
     description   TEXT,
     tags          TEXT,
     filename      TEXT,
     sha256        TEXT NOT NULL,
     content_fingerprint TEXT,
     normalized_fingerprint TEXT,
+    fingerprint_version INTEGER NOT NULL DEFAULT 1,
     size_bytes    INTEGER,
     status        TEXT NOT NULL CHECK (status IN ('pending','success','failed')),
     presentation_id INTEGER,
@@ -21,13 +28,11 @@ CREATE TABLE IF NOT EXISTS exports (
     retry_count   INTEGER NOT NULL DEFAULT 0,
     drive_file_id TEXT,
     drive_url     TEXT,
+    drive_unavailable_at TEXT,
     error         TEXT,
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS ix_exports_created ON exports(created_at DESC);
--- закрывает гонку: два одновременных одинаковых файла не станут оба 'success'
-CREATE UNIQUE INDEX IF NOT EXISTS ux_exports_sha_success
-    ON exports(sha256) WHERE status = 'success';
 """
 
 
@@ -50,10 +55,21 @@ def init_db(db_path: str) -> None:
         c.executescript(SCHEMA)
         c.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in c.execute("PRAGMA table_info(exports)")}
+        if "title_key" not in columns:
+            c.execute("ALTER TABLE exports ADD COLUMN title_key TEXT")
+        unindexed_titles = c.execute("SELECT id,title FROM exports WHERE title_key IS NULL").fetchall()
+        c.executemany(
+            "UPDATE exports SET title_key=? WHERE id=?",
+            ((title_key(row["title"]), row["id"]) for row in unindexed_titles),
+        )
         if "content_fingerprint" not in columns:
             c.execute("ALTER TABLE exports ADD COLUMN content_fingerprint TEXT")
         if "normalized_fingerprint" not in columns:
             c.execute("ALTER TABLE exports ADD COLUMN normalized_fingerprint TEXT")
+        if "fingerprint_version" not in columns:
+            c.execute("ALTER TABLE exports ADD COLUMN fingerprint_version INTEGER NOT NULL DEFAULT 1")
+        if "drive_unavailable_at" not in columns:
+            c.execute("ALTER TABLE exports ADD COLUMN drive_unavailable_at TEXT")
         if "presentation_id" not in columns:
             c.execute("ALTER TABLE exports ADD COLUMN presentation_id INTEGER")
         if "version_number" not in columns:
@@ -64,15 +80,28 @@ def init_db(db_path: str) -> None:
             c.execute("ALTER TABLE exports ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
         c.execute("UPDATE exports SET presentation_id=id WHERE presentation_id IS NULL")
         c.execute("UPDATE exports SET is_active=0 WHERE status!='success'")
+        c.execute("DROP INDEX IF EXISTS ux_exports_sha_success")
+        c.execute("DROP INDEX IF EXISTS ux_exports_fingerprint_success")
+        c.execute("DROP INDEX IF EXISTS ix_exports_normalized_success")
         c.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_exports_fingerprint_success "
-            "ON exports(content_fingerprint) "
-            "WHERE status='success' AND content_fingerprint IS NOT NULL"
+            f"CREATE UNIQUE INDEX IF NOT EXISTS ux_exports_sha_available ON exports(sha256) WHERE {AVAILABLE}"
+        )
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_exports_fingerprint_available "
+            f"ON exports(content_fingerprint) WHERE {AVAILABLE} AND content_fingerprint IS NOT NULL"
         )
         # Несколько старых экспортов могут дать один новый отпечаток. Сохраняем их историю.
         c.execute(
-            "CREATE INDEX IF NOT EXISTS ix_exports_normalized_success "
-            "ON exports(normalized_fingerprint) WHERE status='success'"
+            "CREATE INDEX IF NOT EXISTS ix_exports_normalized_available "
+            f"ON exports(normalized_fingerprint) WHERE {AVAILABLE}"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS ix_exports_drive_available "
+            f"ON exports(drive_file_id) WHERE {AVAILABLE}"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS ix_exports_title_available "
+            f"ON exports(title_key) WHERE {AVAILABLE}"
         )
         c.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_exports_presentation_version "
@@ -91,14 +120,14 @@ def init_db(db_path: str) -> None:
 def find_success_by_hash(db_path: str, sha256: str) -> sqlite3.Row | None:
     with connect(db_path) as c:
         return c.execute(
-            "SELECT * FROM exports WHERE sha256=? AND status='success' LIMIT 1", (sha256,)
+            f"SELECT * FROM exports WHERE sha256=? AND {AVAILABLE} LIMIT 1", (sha256,)
         ).fetchone()
 
 
 def find_success_by_fingerprint(db_path: str, fingerprint: str) -> sqlite3.Row | None:
     with connect(db_path) as c:
         return c.execute(
-            "SELECT * FROM exports WHERE content_fingerprint=? AND status='success' LIMIT 1",
+            f"SELECT * FROM exports WHERE content_fingerprint=? AND {AVAILABLE} LIMIT 1",
             (fingerprint,),
         ).fetchone()
 
@@ -106,10 +135,51 @@ def find_success_by_fingerprint(db_path: str, fingerprint: str) -> sqlite3.Row |
 def find_success_by_normalized_fingerprint(db_path: str, fingerprint: str) -> sqlite3.Row | None:
     with connect(db_path) as c:
         return c.execute(
-            "SELECT * FROM exports WHERE normalized_fingerprint=? AND status='success' "
+            f"SELECT * FROM exports WHERE normalized_fingerprint=? AND fingerprint_version=? AND {AVAILABLE} "
             "ORDER BY (drive_file_id IS NULL OR drive_file_id LIKE 'stub-%' OR drive_url IS NULL), id LIMIT 1",
-            (fingerprint,),
+            (fingerprint, FINGERPRINT_VERSION),
         ).fetchone()
+
+
+def find_success_by_title(db_path: str, key: str) -> sqlite3.Row | None:
+    with connect(db_path) as c:
+        return c.execute(
+            f"SELECT * FROM exports WHERE title_key=? AND {AVAILABLE} ORDER BY id LIMIT 1",
+            (key,),
+        ).fetchone()
+
+
+def available_drive_ids(db_path: str) -> set[str]:
+    with connect(db_path) as c:
+        return {row[0] for row in c.execute(
+            f"SELECT DISTINCT drive_file_id FROM exports WHERE {AVAILABLE} AND drive_file_id IS NOT NULL"
+        )}
+
+
+def _activate_latest_if_missing(c: sqlite3.Connection, presentation_id: int) -> None:
+    c.execute(
+        "UPDATE exports SET is_active=1 WHERE id=("
+        f"SELECT id FROM exports WHERE presentation_id=? AND {AVAILABLE} ORDER BY version_number DESC LIMIT 1"
+        f") AND NOT EXISTS (SELECT 1 FROM exports WHERE presentation_id=? AND {AVAILABLE} AND is_active=1)",
+        (presentation_id, presentation_id),
+    )
+
+
+def mark_drive_unavailable(db_path: str, file_id: str | None) -> int:
+    with connect(db_path) as c:
+        c.execute("BEGIN IMMEDIATE")
+        affected = c.execute(
+            f"SELECT DISTINCT presentation_id FROM exports WHERE drive_file_id IS ? AND {AVAILABLE} AND is_active=1",
+            (file_id,),
+        ).fetchall()
+        result = c.execute(
+            "UPDATE exports SET drive_unavailable_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), is_active=0 "
+            f"WHERE drive_file_id IS ? AND {AVAILABLE}",
+            (file_id,),
+        )
+        for row in affected:
+            _activate_latest_if_missing(c, row["presentation_id"])
+        return result.rowcount
 
 
 def get_export(db_path: str, export_id: int) -> dict | None:
@@ -124,12 +194,15 @@ def create_pending(
 ) -> int:
     with connect(db_path) as c:
         c.execute("BEGIN IMMEDIATE")
-        fields = (title, description, tags, filename, sha256, content_fingerprint, normalized_fingerprint, size)
+        fields = (
+            title, title_key(title), description, tags, filename, sha256, content_fingerprint,
+            normalized_fingerprint, FINGERPRINT_VERSION, size,
+        )
         if presentation_id is None:
             cur = c.execute(
-                "INSERT INTO exports(title,description,tags,filename,sha256,content_fingerprint,"
-                "normalized_fingerprint,size_bytes,status,presentation_id,version_number,is_active)"
-                " VALUES (?,?,?,?,?,?,?,?, 'pending',NULL,1,0)",
+                "INSERT INTO exports(title,title_key,description,tags,filename,sha256,content_fingerprint,"
+                "normalized_fingerprint,fingerprint_version,size_bytes,status,presentation_id,version_number,is_active)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?, 'pending',NULL,1,0)",
                 fields,
             )
             rec_id = cur.lastrowid
@@ -141,9 +214,9 @@ def create_pending(
             (presentation_id,),
         ).fetchone()[0]
         cur = c.execute(
-            "INSERT INTO exports(title,description,tags,filename,sha256,content_fingerprint,"
-            "normalized_fingerprint,size_bytes,status,presentation_id,version_number,is_active)"
-            " VALUES (?,?,?,?,?,?,?,?, 'pending',?,?,0)",
+            "INSERT INTO exports(title,title_key,description,tags,filename,sha256,content_fingerprint,"
+            "normalized_fingerprint,fingerprint_version,size_bytes,status,presentation_id,version_number,is_active)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?, 'pending',?,?,0)",
             (*fields, presentation_id, latest + 1),
         )
         return cur.lastrowid
@@ -156,12 +229,12 @@ def prepare_retry(
     with connect(db_path) as c:
         cur = c.execute(
             "UPDATE exports SET status='pending', sha256=?, content_fingerprint=?,"
-            "normalized_fingerprint=?, size_bytes=?, error=NULL,"
+            "normalized_fingerprint=?, fingerprint_version=?, size_bytes=?, error=NULL,"
             "retry_count=retry_count+1 WHERE id=? AND status='failed' "
             "AND (normalized_fingerprint=? OR content_fingerprint=? "
             "OR (content_fingerprint IS NULL AND sha256=?))",
             (
-                sha256, content_fingerprint, normalized_fingerprint, size, export_id,
+                sha256, content_fingerprint, normalized_fingerprint, FINGERPRINT_VERSION, size, export_id,
                 normalized_fingerprint, content_fingerprint, original_sha256,
             ),
         )
@@ -172,7 +245,8 @@ def list_versions(db_path: str, presentation_id: int) -> list[dict]:
     with connect(db_path) as c:
         rows = c.execute(
             "SELECT id,presentation_id,version_number,title,filename,status,is_active,"
-            "sha256,size_bytes,drive_file_id,drive_url,error,retry_count,created_at "
+            "sha256,size_bytes,drive_file_id,CASE WHEN drive_unavailable_at IS NULL THEN drive_url END AS drive_url,"
+            "drive_unavailable_at,error,retry_count,created_at "
             "FROM exports WHERE presentation_id=? ORDER BY version_number DESC",
             (presentation_id,),
         ).fetchall()
@@ -186,7 +260,7 @@ def activate_version(db_path: str, presentation_id: int, version_id: int) -> boo
     with connect(db_path) as c:
         c.execute("BEGIN IMMEDIATE")
         target = c.execute(
-            "SELECT id FROM exports WHERE id=? AND presentation_id=? AND status='success'",
+            f"SELECT id FROM exports WHERE id=? AND presentation_id=? AND {AVAILABLE}",
             (version_id, presentation_id),
         ).fetchone()
         if target is None:
@@ -199,16 +273,23 @@ def activate_version(db_path: str, presentation_id: int, version_id: int) -> boo
         return True
 
 
-def list_exports(db_path: str, limit: int = 100, offset: int = 0, status: str | None = None) -> dict:
-    where = " WHERE status=?" if status else ""
-    params: tuple = (status, limit, offset) if status else (limit, offset)
+def list_exports(
+    db_path: str, limit: int = 100, offset: int = 0, status: str | None = None, available_only: bool = False,
+) -> dict:
+    criteria = ["status=?"] if status else []
+    if available_only:
+        criteria.append(AVAILABLE)
+    where = " WHERE " + " AND ".join(criteria) if criteria else ""
+    params = (status,) if status else ()
     with connect(db_path) as c:
-        total = c.execute("SELECT COUNT(*) FROM exports" + where, (status,) if status else ()).fetchone()[0]
+        total = c.execute("SELECT COUNT(*) FROM exports" + where, params).fetchone()[0]
         rows = c.execute(
             "SELECT id,title,description,tags,filename,sha256,size_bytes,status,"
-            "presentation_id,version_number,is_active,retry_count,drive_url,error,created_at "
+            "presentation_id,version_number,is_active,retry_count,"
+            "CASE WHEN drive_unavailable_at IS NULL THEN drive_url END AS drive_url,"
+            "drive_unavailable_at,error,created_at "
             "FROM exports" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
-            params,
+            (*params, limit, offset),
         ).fetchall()
         items = [dict(row) for row in rows]
         for item in items:
@@ -232,7 +313,7 @@ def mark_success(db_path: str, rec_id: int, drive_file_id: str, drive_url: str) 
         )
         c.execute(
             "UPDATE exports SET status='success', drive_file_id=?, drive_url=?,"
-            "is_active=1 WHERE id=?",
+            "drive_unavailable_at=NULL, is_active=1 WHERE id=?",
             (drive_file_id, drive_url, rec_id),
         )
 
@@ -245,16 +326,18 @@ def import_success(
     with connect(db_path) as c:
         c.execute("BEGIN IMMEDIATE")
         existing = c.execute(
-            "SELECT id,drive_file_id,drive_url,normalized_fingerprint FROM exports WHERE status='success' "
-            "AND (sha256=? OR content_fingerprint=? OR normalized_fingerprint=?) "
+            "SELECT id,drive_file_id,drive_url,normalized_fingerprint,fingerprint_version "
+            f"FROM exports WHERE {AVAILABLE} "
+            "AND (sha256=? OR content_fingerprint=? OR (normalized_fingerprint=? AND fingerprint_version=?)) "
             "ORDER BY (sha256=?) DESC, (content_fingerprint=?) DESC, id LIMIT 1",
-            (sha256, content_fingerprint, normalized_fingerprint, sha256, content_fingerprint),
+            (sha256, content_fingerprint, normalized_fingerprint, FINGERPRINT_VERSION, sha256, content_fingerprint),
         ).fetchone()
         if existing:
-            if existing["normalized_fingerprint"] != normalized_fingerprint:
+            if (existing["normalized_fingerprint"] != normalized_fingerprint
+                    or existing["fingerprint_version"] != FINGERPRINT_VERSION):
                 c.execute(
-                    "UPDATE exports SET normalized_fingerprint=? WHERE id=?",
-                    (normalized_fingerprint, existing["id"]),
+                    "UPDATE exports SET normalized_fingerprint=?,fingerprint_version=? WHERE id=?",
+                    (normalized_fingerprint, FINGERPRINT_VERSION, existing["id"]),
                 )
             current_drive_id = existing["drive_file_id"]
             if not existing["drive_url"] or not current_drive_id or current_drive_id.startswith("stub-"):
@@ -263,12 +346,26 @@ def import_success(
                     (drive_file_id, drive_url, existing["id"]),
                 )
             return False
+        archived = c.execute(
+            "SELECT id,presentation_id FROM exports WHERE status='success' AND drive_unavailable_at IS NOT NULL "
+            "AND drive_file_id=? AND sha256=? ORDER BY id DESC LIMIT 1",
+            (drive_file_id, sha256),
+        ).fetchone()
+        if archived:
+            c.execute(
+                "UPDATE exports SET drive_unavailable_at=NULL,drive_url=?,normalized_fingerprint=?,"
+                "fingerprint_version=? WHERE id=?",
+                (drive_url, normalized_fingerprint, FINGERPRINT_VERSION, archived["id"]),
+            )
+            _activate_latest_if_missing(c, archived["presentation_id"])
+            return False
         cur = c.execute(
-            "INSERT INTO exports(title,description,tags,filename,sha256,content_fingerprint,"
-            "normalized_fingerprint,size_bytes,status,presentation_id,version_number,is_active,drive_file_id,drive_url) "
-            "VALUES (?,?, '', ?,?,?,?,?, 'success',NULL,1,0,?,?)",
+            "INSERT INTO exports(title,title_key,description,tags,filename,sha256,content_fingerprint,"
+            "normalized_fingerprint,fingerprint_version,size_bytes,status,presentation_id,version_number,"
+            "is_active,drive_file_id,drive_url) VALUES (?,?,?, '', ?,?,?,?,?,?, 'success',NULL,1,0,?,?)",
             (
-                title, description, filename, sha256, content_fingerprint, normalized_fingerprint, size,
+                title, title_key(title), description, filename, sha256, content_fingerprint, normalized_fingerprint,
+                FINGERPRINT_VERSION, size,
                 drive_file_id, drive_url,
             ),
         )

@@ -1,16 +1,16 @@
+import asyncio
 import hashlib
 import hmac
 import logging
-import re
 import sqlite3
 import zipfile
 import zlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Literal
+from typing import Callable, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -19,14 +19,19 @@ from pydantic import BaseModel
 
 from . import db
 from .config import Settings, get_settings
-from .dedup import ContentTooLargeError, KeyedLock, content_fingerprints
-from .drive import Drive, DriveClient, DriveError, StubDrive, file_link
+from .dedup import FINGERPRINT_VERSION, ContentTooLargeError, KeyedLock, content_fingerprints
+from .drive import Drive, DriveClient, DriveError, DriveNameConflict, StubDrive, file_link
+from .naming import drive_filename, title_from_filename, title_key, version_title
 
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 ALLOWED_MIME = {PPTX_MIME, "application/octet-stream"}  # браузеры/Office иногда шлют octet-stream
 CHUNK = 1024 * 1024
 MAX_BATCH_FILES = 10
+DRIVE_CHECK_INTERVAL_SECONDS = 60
 _fingerprint_lock = KeyedLock()
+_title_lock = KeyedLock()
+_version_lock = KeyedLock()
+TITLE_CONFLICT_MESSAGE = "Презентация с таким названием уже есть. Укажите другое название."
 logger = logging.getLogger("uvicorn.error").getChild("drive_sync")
 ADMIN_RESPONSES = {
     401: {"description": "Отсутствует или неверен X-Admin-Token"},
@@ -92,6 +97,7 @@ class VersionResponse(BaseModel):
     size_bytes: int | None
     drive_file_id: str | None
     drive_url: str | None
+    drive_unavailable_at: str | None
     error: str | None
     retry_count: int
     created_at: str
@@ -123,6 +129,7 @@ class HistoryItemResponse(BaseModel):
     is_active: bool
     retry_count: int
     drive_url: str | None
+    drive_unavailable_at: str | None
     error: str | None
     created_at: str
 
@@ -138,6 +145,7 @@ class DriveSyncResponse(BaseModel):
     total: int
     imported: int
     duplicates: int
+    unavailable: int
     failed: int
     errors: list[dict[str, str]]
 
@@ -152,10 +160,19 @@ def get_drive() -> Drive:
 async def lifespan(app: FastAPI):
     settings = get_settings()
     db.init_db(settings.db_path)
+    monitor = None
     if not settings.drive_stub and settings.google_drive_folder_id:
         logger.info("Indexing Google Drive presentations before accepting uploads")
-        await _sync_drive(settings, get_drive())
-    yield
+        drive = get_drive()
+        await _sync_drive(settings, drive)
+        monitor = asyncio.create_task(_monitor_drive(settings, drive))
+    try:
+        yield
+    finally:
+        if monitor is not None:
+            monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
 
 
 app = FastAPI(title="Slidoteka Export API", version="0.1.0", lifespan=lifespan)
@@ -165,11 +182,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
-
-
-def _safe_name(title: str) -> str:
-    name = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", title).strip()[:150] or "presentation"
-    return f"{name}.pptx"
 
 
 def _is_valid_pptx(path: Path) -> bool:
@@ -234,8 +246,8 @@ async def _prepare_upload(file: UploadFile, s: Settings) -> PreparedUpload:
 
 
 def _error_detail(error: HTTPException) -> str:
-    if isinstance(error.detail, str):
-        return error.detail
+    if isinstance(error.detail, dict) and isinstance(error.detail.get("message"), str):
+        return error.detail["message"]
     return str(error.detail)
 
 
@@ -245,6 +257,26 @@ def _find_duplicate(s: Settings, prepared: PreparedUpload) -> sqlite3.Row | None
         or db.find_success_by_fingerprint(s.db_path, prepared.legacy_fingerprint)
         or db.find_success_by_hash(s.db_path, prepared.sha256)
     )
+
+
+async def _find_available_export(
+    s: Settings, drive: Drive, find: Callable[[], sqlite3.Row | None],
+) -> sqlite3.Row | None:
+    while record := find():
+        if s.drive_stub:
+            return record
+        file_id = record["drive_file_id"]
+        try:
+            if file_id and not file_id.startswith("stub-") and await drive.file_available(file_id):
+                return record
+        except DriveError as e:
+            raise HTTPException(502, "Не удалось проверить существующий файл в Google Drive") from e
+        db.mark_drive_unavailable(s.db_path, file_id)
+    return None
+
+
+def _title_conflict() -> HTTPException:
+    return HTTPException(409, detail={"code": "TITLE_CONFLICT", "message": TITLE_CONFLICT_MESSAGE})
 
 
 async def _store_prepared(
@@ -259,16 +291,20 @@ async def _store_prepared(
     retry_export_id: int | None = None,
     retry_original_sha256: str | None = None,
 ) -> dict:
-    async with _fingerprint_lock.hold(prepared.fingerprint):
-        dup = _find_duplicate(s, prepared)
+    key = title_key(title)
+    async with _fingerprint_lock.hold(prepared.fingerprint), _title_lock.hold(key):
+        dup = await _find_available_export(s, drive, lambda: _find_duplicate(s, prepared))
         if dup:
             raise HTTPException(
                 409,
                 detail={
                     "message": "Такая презентация уже загружена",
-                    "drive_url": dup["drive_url"],
+                    "drive_url": dup["drive_url"] or file_link(dup["drive_file_id"]),
                 },
             )
+
+        if await _find_available_export(s, drive, lambda: db.find_success_by_title(s.db_path, key)):
+            raise _title_conflict()
 
         if retry_export_id is None:
             rec_id = db.create_pending(
@@ -301,12 +337,15 @@ async def _store_prepared(
         try:
             info = await drive.upload(
                 prepared.path,
-                _safe_name(title),
+                drive_filename(title),
                 f"{description}\n\nТеги: {tags}".strip(),
                 PPTX_MIME,
                 app_properties={"backend_export_id": f"{rec_id}:{prepared.fingerprint}"},
                 legacy_retry_sha256=retry_original_sha256,
             )
+        except DriveNameConflict as e:
+            db.mark_failed(s.db_path, rec_id, TITLE_CONFLICT_MESSAGE)
+            raise _title_conflict() from e
         except DriveError as e:
             db.mark_failed(s.db_path, rec_id, str(e))
             raise HTTPException(502, "Не удалось сохранить файл в Google Drive") from e
@@ -350,12 +389,13 @@ def list_exports(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     status: Literal["pending", "success", "failed"] | None = None,
+    available_only: bool = False,
     x_admin_token: str | None = Header(default=None),
     s: Settings = Depends(get_settings),
 ):
     """Журнал загрузок для страницы администратора."""
     _require_admin(x_admin_token, s)
-    return db.list_exports(s.db_path, limit, offset, status)
+    return db.list_exports(s.db_path, limit, offset, status, available_only)
 
 
 @app.post(
@@ -382,11 +422,36 @@ async def sync_drive(
         raise HTTPException(502, "Не удалось получить список из Google Drive") from e
 
 
-async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
+async def _reconcile_drive(s: Settings, drive: Drive) -> tuple[list[dict], int, list[dict[str, str]]]:
+    registered_ids = db.available_drive_ids(s.db_path)
     files = await drive.list_presentations()
+    missing_ids = registered_ids - {item["id"] for item in files if item.get("id")}
+    unavailable = 0
+    errors = []
+    for file_id in sorted(missing_ids):
+        try:
+            if file_id.startswith("stub-") or not await drive.file_available(file_id):
+                unavailable += db.mark_drive_unavailable(s.db_path, file_id)
+        except DriveError as exc:
+            errors.append({"filename": file_id, "error": str(exc)})
+    return files, unavailable, errors
+
+
+async def _monitor_drive(s: Settings, drive: Drive) -> None:
+    while True:
+        await asyncio.sleep(DRIVE_CHECK_INTERVAL_SECONDS)
+        try:
+            _, unavailable, errors = await _reconcile_drive(s, drive)
+            if unavailable or errors:
+                logger.info("Google Drive availability: unavailable=%d failed=%d", unavailable, len(errors))
+        except (DriveError, sqlite3.Error) as exc:
+            logger.warning("Google Drive availability check failed: %s", exc)
+
+
+async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
+    files, unavailable, errors = await _reconcile_drive(s, drive)
     imported = 0
     duplicates = 0
-    errors: list[dict[str, str]] = []
     for item in files:
         filename = str(item.get("name") or f"{item.get('id', 'unknown')}.pptx")
         file_id = str(item.get("id") or "")
@@ -396,7 +461,8 @@ async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
         if checksum := item.get("sha256Checksum"):
             existing = db.find_success_by_hash(s.db_path, checksum)
             if (
-                existing and existing["normalized_fingerprint"] and existing["drive_url"]
+                existing and existing["fingerprint_version"] == FINGERPRINT_VERSION
+                and existing["normalized_fingerprint"] and existing["drive_url"]
                 and existing["drive_file_id"] == file_id
             ):
                 duplicates += 1
@@ -414,7 +480,7 @@ async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
                 while chunk := source.read(CHUNK):
                     sha.update(chunk)
             fingerprint, legacy_fingerprint = content_fingerprints(tmp_path, s.max_bytes)
-            title = (Path(filename).stem or "presentation")[:255]
+            title = (title_from_filename(filename) or "presentation")[:255]
             drive_url = item.get("webViewLink") or file_link(file_id)
             async with _fingerprint_lock.hold(fingerprint):
                 if db.import_success(
@@ -449,13 +515,14 @@ async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
                 tmp_path.unlink(missing_ok=True)
 
     logger.info(
-        "Google Drive index: total=%d imported=%d duplicates=%d failed=%d",
-        len(files), imported, duplicates, len(errors),
+        "Google Drive index: total=%d imported=%d duplicates=%d failed=%d unavailable=%d",
+        len(files), imported, duplicates, len(errors), unavailable,
     )
     for error in errors:
         logger.warning("Google Drive index skipped %r: %s", error["filename"], error["error"])
     return DriveSyncResponse(
-        total=len(files), imported=imported, duplicates=duplicates, failed=len(errors), errors=errors,
+        total=len(files), imported=imported, duplicates=duplicates, unavailable=unavailable,
+        failed=len(errors), errors=errors,
     )
 
 
@@ -465,7 +532,7 @@ async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
     response_model=ExportResponse,
     responses={
         400: {"description": "Пустой или повреждённый PPTX"},
-        409: {"description": "Дубликат; detail содержит drive_url"},
+        409: {"description": "Совпало содержимое или название презентации"},
         413: {"description": "Превышен лимит размера"},
         415: {"description": "Неверное расширение или MIME"},
         502: {"description": "Ошибка Google Drive"},
@@ -560,7 +627,7 @@ async def create_exports_batch(
 
         for index, prepared in prepared_items:
             base_name = prepared.filename.replace("\\", "/").rsplit("/", 1)[-1]
-            title = (Path(base_name).stem or "presentation")[:255]
+            title = (title_from_filename(base_name) or "presentation")[:255]
             try:
                 result = await _store_prepared(
                     prepared,
@@ -572,7 +639,7 @@ async def create_exports_batch(
                 )
                 results.append({"index": index, "filename": prepared.filename, **result})
             except HTTPException as e:
-                duplicate = e.status_code == 409 and isinstance(e.detail, dict)
+                duplicate = e.status_code == 409 and isinstance(e.detail, dict) and bool(e.detail.get("drive_url"))
                 results.append(
                     {
                         "index": index,
@@ -631,7 +698,7 @@ def get_versions(
     responses={
         **ADMIN_RESPONSES,
         404: {"description": "Презентация не найдена"},
-        409: {"description": "Нет успешной исходной презентации или найден дубликат"},
+        409: {"description": "Нет успешной исходной презентации, совпало содержимое или занято название"},
         413: {"description": "Превышен лимит размера"},
         415: {"description": "Неверное расширение или MIME"},
         502: {"description": "Ошибка Google Drive"},
@@ -640,6 +707,7 @@ def get_versions(
 async def create_version(
     export_id: int,
     file: UploadFile = File(...),
+    title: str | None = Form(default=None, min_length=1, max_length=255),
     x_admin_token: str | None = Header(default=None),
     s: Settings = Depends(get_settings),
     drive: Drive = Depends(get_drive),
@@ -648,25 +716,27 @@ async def create_version(
     record = db.get_export(s.db_path, export_id)
     if record is None:
         raise HTTPException(404, "Презентация не найдена")
-    versions = db.list_versions(s.db_path, record["presentation_id"])
-    successful = [version for version in versions if version["status"] == "success"]
-    if not successful:
-        raise HTTPException(409, "Нельзя создать версию без успешной исходной презентации")
-    active = next((version for version in successful if version["is_active"]), successful[0])
-    metadata = db.get_export(s.db_path, active["id"])
-    prepared = await _prepare_upload(file, s)
-    try:
-        return await _store_prepared(
-            prepared,
-            title=metadata["title"],
-            description=metadata["description"] or "",
-            tags=metadata["tags"] or "",
-            s=s,
-            drive=drive,
-            presentation_id=record["presentation_id"],
-        )
-    finally:
-        prepared.path.unlink(missing_ok=True)
+    presentation_id = record["presentation_id"]
+    async with _version_lock.hold(str(presentation_id)):
+        versions = db.list_versions(s.db_path, presentation_id)
+        successful = [version for version in versions if version["status"] == "success"]
+        if not successful:
+            raise HTTPException(409, "Нельзя создать версию без успешной исходной презентации")
+        active = next((version for version in successful if version["is_active"]), successful[0])
+        metadata = db.get_export(s.db_path, active["id"])
+        prepared = await _prepare_upload(file, s)
+        try:
+            return await _store_prepared(
+                prepared,
+                title=title or version_title(versions[-1]["title"], versions[0]["version_number"] + 1),
+                description=metadata["description"] or "",
+                tags=metadata["tags"] or "",
+                s=s,
+                drive=drive,
+                presentation_id=presentation_id,
+            )
+        finally:
+            prepared.path.unlink(missing_ok=True)
 
 
 @app.post(

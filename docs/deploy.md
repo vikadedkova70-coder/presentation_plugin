@@ -103,9 +103,9 @@ Compose сохраняет базу SQLite в `backend/data`. Проверьте
 сервер читает `.pptx` из `GOOGLE_DRIVE_FOLDER_ID`, добавляет недостающие записи в базу и
 обновляет отпечатки уже известных презентаций. Первый запуск может занять время на загрузку
 файлов. Проверьте, что `/health` отвечает `200`, а в `docker compose logs --tail=100 api`
-появилась строка `Google Drive index: total=… imported=… duplicates=… failed=…`. Чтобы увидеть
-записи после импорта, откройте Swagger `/docs` и выполните `GET /api/exports` с `status=success`
-и `X-Admin-Token`. [Команды для просмотра SQLite и сценарий демонстрации](../backend/README.md#проверка-и-импорт-на-vps)
+появилась строка `Google Drive index: total=… imported=… duplicates=… failed=… unavailable=…`.
+Для просмотра доступных записей откройте Swagger `/docs` и выполните `GET /api/exports` с
+`available_only=true` и `X-Admin-Token`. [Команды для просмотра SQLite](../backend/README.md#проверка-и-импорт-на-vps)
 
 ## Обновление и резервная копия
 

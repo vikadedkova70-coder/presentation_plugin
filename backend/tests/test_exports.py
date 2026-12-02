@@ -1,23 +1,27 @@
 import asyncio
 import hashlib
 import io
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+import pytest
 from conftest import make_pptx
 from fastapi.testclient import TestClient
 
 from app import db, main
 from app.config import get_settings
-from app.drive import DriveClient, FOLDER_MIME
+from app.drive import DriveClient, DriveNameConflict, FOLDER_MIME
 from app.main import app
 
 PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 ADMIN = {"X-Admin-Token": "test-admin"}
 
 
-def post(client, data: bytes, name="deck.pptx", mime=PPTX, title="Отчёт"):
+def post(client, data: bytes, name="deck.pptx", mime=PPTX, title=None):
+    if title is None:
+        title = f"Отчёт {hashlib.sha256(data).hexdigest()[:12]}"
     return client.post(
         "/api/exports",
         data={"title": title, "description": "d", "tags": "a, b ,a"},
@@ -128,6 +132,31 @@ def test_concurrent_duplicate_returns_one_success_and_one_link(client, fake_driv
     assert fake_drive.calls == 1
 
 
+def test_concurrent_same_title_with_different_content_is_rejected(client, fake_drive):
+    fake_drive.delay = 0.05
+    cases = [("title-first", "Общий отчёт"), ("title-second", "  оБЩИЙ  оТЧЁТ  ")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda case: post(client, make_pptx(case[0]), title=case[1]), cases))
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    conflict = next(response for response in responses if response.status_code == 409)
+    assert conflict.json()["detail"]["code"] == "TITLE_CONFLICT"
+    assert fake_drive.calls == 1
+
+
+def test_drive_upload_rejects_an_existing_name_outside_the_index(tmp_path, monkeypatch):
+    credentials = type("Credentials", (), {"valid": True, "token": "test"})()
+    drive = DriveClient(credentials, "folder", make_public=False)
+    path = tmp_path / "deck.pptx"
+    path.write_bytes(make_pptx("external-title"))
+
+    async def list_presentations():
+        return [{"name": "новый  отчёт.PPTX"}]
+
+    monkeypatch.setattr(drive, "list_presentations", list_presentations)
+    with pytest.raises(DriveNameConflict):
+        asyncio.run(drive.upload(path, "Новый отчёт.pptx", "", PPTX))
+
+
 def make_resaved_pptx(slide_text, core_props, *, reverse=False, last_view="sldView"):
     parts = [
         ("[Content_Types].xml", "<Types/>"),
@@ -190,6 +219,11 @@ def test_drive_files_are_indexed_on_startup_and_dedup_survives_restart(tmp_path,
     )
     legacy_url = "https://drive.example/legacy"
     db.mark_success(settings.db_path, legacy_id, "legacy", legacy_url)
+    with db.connect(settings.db_path) as connection:
+        connection.execute(
+            "UPDATE exports SET fingerprint_version=1, normalized_fingerprint='previous' WHERE id=?",
+            (legacy_id,),
+        )
 
     with TestClient(app) as client:
         items = client.get("/api/exports?status=success", headers=ADMIN).json()["items"]
@@ -220,6 +254,152 @@ def test_changed_slide_content_is_not_a_duplicate(client, fake_drive):
     assert post(client, make_resaved_pptx("slide one", "same")).status_code == 201
     assert post(client, make_resaved_pptx("slide two", "same")).status_code == 201
     assert fake_drive.calls == 2
+
+
+def make_edited_number_pptx(number, language, *, end_properties="", run_format=""):
+    slide = (
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:p>"
+        f'<a:r><a:rPr lang="{language}" dirty="0" {run_format}/><a:t>{number}</a:t></a:r>'
+        f"{end_properties}</a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+        archive.writestr("ppt/slides/slide1.xml", slide)
+    return buf.getvalue()
+
+
+def test_reverting_slide_number_finds_first_deck_but_content_and_formatting_remain_distinct(client, fake_drive):
+    original = make_edited_number_pptx("1", "ru-RU")
+    edited = make_edited_number_pptx("2", "ru-RU")
+    restored = make_edited_number_pptx("1", "en-US", end_properties='<a:endParaRPr lang="ru-RU" dirty="0"/>')
+    formatted = make_edited_number_pptx("1", "en-US", run_format='b="1"')
+    first = post(client, original, title="same title")
+    assert first.status_code == 201
+    assert post(client, edited, title="edited title").status_code == 201
+
+    repeat = post(client, restored, title="another title")
+    assert repeat.status_code == 409
+    assert repeat.json()["detail"]["drive_url"] == first.json()["drive_url"]
+    assert post(client, formatted, title="formatted title").status_code == 201
+    assert fake_drive.calls == 3
+
+
+def make_independent_pptx(identity, *, position=100, media=b"same image"):
+    namespaces = (
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:a16="http://schemas.microsoft.com/office/drawing/2014/main" '
+        'xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main"'
+    )
+    shape_id = f"{{00000000-0000-0000-0000-{identity:012X}}}"
+    field_id = f"{{00000000-0000-0000-0001-{identity:012X}}}"
+    common = (
+        '<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="TextBox 1">'
+        '<a:extLst><a:ext uri="shape-id">'
+        f'<a16:creationId id="{shape_id}"/>'
+        '</a:ext></a:extLst></p:cNvPr></p:nvSpPr>'
+        f'<p:spPr><a:xfrm><a:off x="{position}" y="100"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>'
+        '<p:extLst><p:ext uri="slide-id">'
+        f'<p14:creationId val="{identity}"/>'
+        '</p:ext></p:extLst></p:cSld>'
+    )
+    layout_field = f'<a:fld id="{field_id}" type="slidenum"><a:t>1</a:t></a:fld>'
+    layout = common.replace("<a:r><a:t>1</a:t></a:r>", layout_field)
+    package = io.BytesIO()
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+        archive.writestr("ppt/slides/slide1.xml", f"<p:sld {namespaces}>{common}</p:sld>")
+        archive.writestr(
+            "ppt/slideLayouts/slideLayout1.xml",
+            f"<p:sldLayout {namespaces}>{layout}</p:sldLayout>",
+        )
+        archive.writestr("ppt/media/image1.png", media)
+    return package.getvalue()
+
+
+def test_independently_created_decks_deduplicate_across_titles(client, fake_drive):
+    first = post(client, make_independent_pptx(12), title="First independent deck")
+    assert first.status_code == 201
+
+    duplicate = post(client, make_independent_pptx(24), title="Second independent deck")
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["drive_url"] == first.json()["drive_url"]
+    assert fake_drive.calls == 1
+
+    assert post(client, make_independent_pptx(36, position=120)).status_code == 201
+    assert post(client, make_independent_pptx(48, media=b"new image")).status_code == 201
+
+
+@pytest.fixture()
+def indexed_drive(tmp_path, fake_drive, monkeypatch):
+    settings = get_settings().model_copy(update={
+        "db_path": str(tmp_path / "drive-availability.db"),
+        "drive_stub": False,
+        "google_drive_folder_id": "test-folder",
+    })
+    app.dependency_overrides[get_settings] = lambda: settings
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    monkeypatch.setattr(main, "get_drive", lambda: fake_drive)
+    return fake_drive
+
+
+def test_deleted_drive_file_is_replaced_on_next_upload(indexed_drive):
+    data = make_pptx("reload-removed-file")
+    with TestClient(app) as client:
+        original = post(client, data).json()
+        indexed_drive.fail_availability_check = True
+        assert post(client, data).status_code == 502
+        indexed_drive.fail_availability_check = False
+        assert post(client, data).status_code == 409
+
+        indexed_drive.unavailable_files.add(original["drive_file_id"])
+        replacement = post(client, data)
+        assert replacement.status_code == 201
+        assert replacement.json()["id"] > original["id"]
+
+        history = client.get("/api/exports", headers=ADMIN).json()["items"]
+        archived = next(item for item in history if item["id"] == original["id"])
+        assert archived["status"] == "success"
+        assert archived["drive_unavailable_at"]
+        assert archived["drive_url"] is None and not archived["is_active"]
+        library = client.get("/api/exports?available_only=true", headers=ADMIN).json()
+        assert [item["id"] for item in library["items"]] == [replacement.json()["id"]]
+        duplicate = post(client, data)
+        assert duplicate.status_code == 409
+        assert duplicate.json()["detail"]["drive_url"] == replacement.json()["drive_url"]
+
+        indexed_drive.unavailable_files.add(replacement.json()["drive_file_id"])
+        reused = post(client, make_pptx("reuse-removed-title"), title=original["title"])
+        assert reused.status_code == 201
+
+
+def test_drive_monitor_updates_sqlite_without_export(indexed_drive, monkeypatch):
+    monkeypatch.setattr(main, "DRIVE_CHECK_INTERVAL_SECONDS", 0.02)
+    data = make_pptx("monitor-removed-file")
+    with TestClient(app) as client:
+        original = post(client, data).json()
+        accessible = post(client, make_pptx("monitor-file-outside-folder")).json()
+        indexed_drive.unavailable_files.add(original["drive_file_id"])
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            items = client.get("/api/exports?available_only=true", headers=ADMIN).json()["items"]
+            if [item["id"] for item in items] == [accessible["id"]]:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("Drive monitor did not retire the deleted file")
+
+        file_id = original["drive_file_id"]
+        indexed_drive.unavailable_files.remove(file_id)
+        indexed_drive.presentation_bytes[file_id] = data
+        indexed_drive.presentations = [{"id": file_id, "name": "Restored.pptx"}]
+        assert client.post("/api/exports/sync-drive", headers=ADMIN).status_code == 200
+        items = client.get("/api/exports?available_only=true", headers=ADMIN).json()["items"]
+        assert {item["id"] for item in items} == {original["id"], accessible["id"]}
 
 
 def test_wrong_extension_415(client):
@@ -328,6 +508,18 @@ def test_batch_duplicate_returns_existing_link(client):
     assert result["drive_url"] == existing.json()["drive_url"]
 
 
+def test_batch_name_conflict_requests_rename_without_marking_content_as_duplicate(client):
+    response = post_batch(client, [
+        ("Итоги.pptx", make_pptx("batch-title-first"), PPTX),
+        ("итоги.pptx", make_pptx("batch-title-second"), PPTX),
+    ])
+    assert response.status_code == 207
+    assert response.json()["duplicates"] == 0
+    rejected = response.json()["results"][1]
+    assert (rejected["status"], rejected["code"]) == ("failed", 409)
+    assert rejected["error"] == main.TITLE_CONFLICT_MESSAGE
+
+
 def test_batch_empty_and_file_count_limit(client):
     empty = client.post("/api/exports/batch", data={"tags": "x"})
     assert empty.status_code == 400
@@ -361,6 +553,7 @@ def test_versions_create_list_and_activate_without_overwriting_drive(client, fak
     second_body = second.json()
     assert second_body["presentation_id"] == export_id
     assert second_body["version_number"] == 2
+    assert second_body["title"] == initial.json()["title"] + " (версия 2)"
     assert second_body["is_active"] is True
 
     versions = client.get(f"/api/exports/{export_id}/versions", headers=ADMIN).json()["versions"]
@@ -379,6 +572,15 @@ def test_versions_create_list_and_activate_without_overwriting_drive(client, fak
     assert next(version for version in versions_after_restore if version["id"] == export_id)["is_active"]
     assert fake_drive.calls == 2
 
+    named_version = client.post(
+        f"/api/exports/{export_id}/versions",
+        headers=ADMIN,
+        data={"title": "Отчёт с дополнениями"},
+        files={"file": ("v3.pptx", make_pptx("version-three"), PPTX)},
+    )
+    assert named_version.status_code == 201
+    assert named_version.json()["title"] == "Отчёт с дополнениями"
+
 
 def test_versions_reject_missing_and_foreign_version(client):
     first = post(client, make_pptx("first-presentation"))
@@ -391,10 +593,10 @@ def test_versions_reject_missing_and_foreign_version(client):
 def test_retry_requires_failed_record_and_matching_content(client, fake_drive):
     original = make_pptx("retry-same")
     fake_drive.fail = True
-    failed_response = post(client, original)
+    failed_response = post(client, original, title="Проверка повтора")
     assert failed_response.status_code == 502
     log = client.get("/api/exports?status=failed", headers=ADMIN).json()["items"]
-    failed_id = next(item["id"] for item in log if item["title"] == "Отчёт")
+    failed_id = next(item["id"] for item in log if item["title"] == "Проверка повтора")
 
     changed = client.post(
         f"/api/exports/{failed_id}/retry",
