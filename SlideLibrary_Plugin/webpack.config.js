@@ -95,7 +95,7 @@ module.exports = async (env = {}, options = {}) => {
 
                             return content.toString().replace(
                                 new RegExp(urlDev.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"),
-                                urlProd.endsWith("/") ? urlProd : `${urlProd}/`,
+                                urlProd,
                             );
                         },
                     },
