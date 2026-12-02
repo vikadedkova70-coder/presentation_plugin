@@ -63,4 +63,4 @@ jobs:
       - name: Deploy backend
         run: |
           ssh ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} \
-            "cd /opt/slidoteka && git pull --ff-only origin main && cd backend && docker compose up -d --build"
+            "cd /opt/slidoteka && git fetch origin main && git restore --source=origin/main --worktree -- SlideLibrary_Plugin/webpack.config.js && git pull --ff-only origin main && cd backend && docker compose up -d --build"
