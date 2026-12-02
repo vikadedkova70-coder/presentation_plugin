@@ -12,33 +12,129 @@
     <div class="ms-welcome">
         <header class="header">
             <h2>Слайдотека</h2>
-            <p class="subtitle">Экспорт презентации в корпоративный каталог</p>
+            <p class="subtitle">Корпоративный каталог презентаций</p>
+
+            <nav class="mode-tabs" role="tablist" aria-label="Режим работы">
+                <button
+                    type="button"
+                    id="tab-single-export"
+                    class="mode-tab active"
+                    role="tab"
+                    aria-selected="true"
+                    aria-controls="panel-single-export"
+                >
+                    Экспортировать открытую
+                </button>
+                <button
+                    type="button"
+                    id="tab-batch-upload"
+                    class="mode-tab"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="panel-batch-upload"
+                >
+                    Загрузить файлы
+                </button>
+            </nav>
         </header>
 
         <main class="main-content">
-            <form id="export-form" novalidate>
-                <div class="ms-field">
-                    <label for="title" class="ms-label">Название презентации <span class="required">*</span></label>
-                    <input type="text" id="title" class="ms-input" placeholder="Например: Отчет Q3 по продажам" required />
+            <!-- Режим 1: Экспорт открытой презентации -->
+            <section
+                id="panel-single-export"
+                class="mode-panel"
+                role="tabpanel"
+                aria-labelledby="tab-single-export"
+            >
+                <form id="export-form" novalidate>
+                    <div class="ms-field">
+                        <label for="title" class="ms-label">Название презентации <span class="required">*</span></label>
+                        <input type="text" id="title" class="ms-input" placeholder="Например: Отчет Q3 по продажам" required />
+                    </div>
+
+                    <div class="ms-field">
+                        <label for="description" class="ms-label">Описание</label>
+                        <textarea id="description" class="ms-textarea" rows="3" placeholder="Краткое содержание или цели презентации..."></textarea>
+                    </div>
+
+                    <div class="ms-field">
+                        <label for="tags" class="ms-label">Теги</label>
+                        <input type="text" id="tags" class="ms-input" placeholder="продажи, отчет, q3 (через запятую)" />
+                    </div>
+
+                    <button type="submit" id="export-btn" class="ms-button-primary">Экспортировать</button>
+                </form>
+
+                <div id="status" class="status-box hidden">
+                    <p id="status-message"></p>
+                    <a id="result-link" href="#" target="_blank" rel="noopener noreferrer" class="hidden">Открыть в Google Drive ↗</a>
+                </div>
+            </section>
+
+            <!-- Режим 2: Пакетная загрузка файлов -->
+            <section
+                id="panel-batch-upload"
+                class="mode-panel hidden"
+                role="tabpanel"
+                aria-labelledby="tab-batch-upload"
+            >
+                <form id="batch-upload-form" novalidate>
+                    <div class="ms-field">
+                        <div class="batch-picker-header">
+                            <label for="batch-files-input" class="ms-label">
+                                Файлы презентаций (.pptx, до 10 шт.)
+                            </label>
+                            <button type="button" id="batch-clear-btn" class="ms-button-secondary hidden">
+                                Очистить список
+                            </button>
+                        </div>
+
+                        <input
+                            type="file"
+                            id="batch-files-input"
+                            class="ms-file-input"
+                            accept=".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                            multiple
+                        />
+
+                        <p id="batch-summary" class="batch-meta">Файлы не выбраны (0 / 10, 0 МБ из 100 МБ)</p>
+                        <p id="batch-validation-error" class="inline-error hidden" role="alert"></p>
+
+                        <ul id="batch-file-list" class="batch-file-list hidden" aria-label="Выбранные файлы"></ul>
+                    </div>
+
+                    <div class="ms-field">
+                        <label for="batch-description" class="ms-label">Описание</label>
+                        <textarea
+                            id="batch-description"
+                            class="ms-textarea"
+                            rows="3"
+                            placeholder="Общее описание для всех файлов в пакете..."
+                        ></textarea>
+                    </div>
+
+                    <div class="ms-field">
+                        <label for="batch-tags" class="ms-label">Теги</label>
+                        <input
+                            type="text"
+                            id="batch-tags"
+                            class="ms-input"
+                            placeholder="маркетинг, шаблоны, 2026 (через запятую)"
+                        />
+                    </div>
+
+                    <button type="submit" id="batch-upload-btn" class="ms-button-primary">Загрузить</button>
+                </form>
+
+                <div id="batch-global-status" class="status-box hidden" role="status">
+                    <p id="batch-global-message"></p>
                 </div>
 
-                <div class="ms-field">
-                    <label for="description" class="ms-label">Описание</label>
-                    <textarea id="description" class="ms-textarea" rows="3" placeholder="Краткое содержание или цели презентации..."></textarea>
+                <div id="batch-results-section" class="batch-results hidden">
+                    <h3 class="batch-results-title">Результаты по файлам</h3>
+                    <ul id="batch-results-list" class="batch-results-list"></ul>
                 </div>
-
-                <div class="ms-field">
-                    <label for="tags" class="ms-label">Теги</label>
-                    <input type="text" id="tags" class="ms-input" placeholder="продажи, отчет, q3 (через запятую)" />
-                </div>
-
-                <button type="submit" id="export-btn" class="ms-button-primary">Экспортировать</button>
-            </form>
-
-            <div id="status" class="status-box hidden">
-                <p id="status-message"></p>
-                <a id="result-link" href="#" target="_blank" class="hidden">Открыть в Google Drive ↗</a>
-            </div>
+            </section>
         </main>
     </div>
 </body>
