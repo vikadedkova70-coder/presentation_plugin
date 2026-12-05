@@ -4,7 +4,7 @@ import hashlib
 import logging
 import secrets
 import time
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlencode, urlsplit
 
 import anyio
@@ -23,6 +23,8 @@ from .db import connect
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 bearer = HTTPBearer(auto_error=False)
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+OptionalBearer = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
 SESSION_IDLE_TTL = 3 * 24 * 60 * 60
 LOGIN_TTL = 10 * 60
 PRIVATE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
@@ -72,7 +74,7 @@ def _role(email: str, s: Settings, authoritative_email: bool) -> Literal["member
     raise HTTPException(403, "Этот Google-аккаунт не имеет доступа к библиотеке")
 
 
-def _google_settings(s: Settings = Depends(get_settings)) -> Settings:
+def _google_settings(s: SettingsDep) -> Settings:
     uri = urlsplit(s.auth_redirect_uri)
     if (s.auth_mode != "google" or not s.auth_google_client_id or not s.auth_google_client_secret
             or uri.scheme != "https" or not uri.hostname or uri.path != "/api/auth/google/callback"
@@ -81,18 +83,21 @@ def _google_settings(s: Settings = Depends(get_settings)) -> Settings:
     return s
 
 
+GoogleSettingsDep = Annotated[Settings, Depends(_google_settings)]
+
+
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
 @router.get("/config")
-def config(response: Response, s: Settings = Depends(get_settings)):
+def config(response: Response, s: SettingsDep):
     response.headers.update(PRIVATE)
     return {"mode": s.auth_mode}
 
 
 @router.post("/google/start")
-def start(body: LoginRequest, response: Response, s: Settings = Depends(_google_settings)):
+def start(body: LoginRequest, response: Response, s: GoogleSettingsDep):
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     now = int(time.time())
     with connect(s.db_path) as c:
@@ -112,7 +117,7 @@ def open_google():
 
 
 @router.get("/google/dialog")
-def dialog(state: str, s: Settings = Depends(_google_settings)):
+def dialog(state: str, s: GoogleSettingsDep):
     with connect(s.db_path) as c:
         attempt = c.execute("SELECT * FROM login_attempts WHERE state=? AND expires_at>?",
                             (state, int(time.time()))).fetchone()
@@ -164,7 +169,7 @@ async def _google_claims(body: ExchangeRequest, s: Settings) -> dict:
 
 
 @router.post("/session", response_model=SessionResponse)
-async def exchange(body: ExchangeRequest, response: Response, s: Settings = Depends(_google_settings)):
+async def exchange(body: ExchangeRequest, response: Response, s: GoogleSettingsDep):
     challenge = base64.urlsafe_b64encode(hashlib.sha256(body.code_verifier.encode()).digest()).decode().rstrip("=")
     with connect(s.db_path) as c:
         attempt = c.execute(
@@ -189,8 +194,7 @@ async def exchange(body: ExchangeRequest, response: Response, s: Settings = Depe
     return SessionResponse(access_token=token, user=user)
 
 
-def require_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-                 s: Settings = Depends(get_settings)) -> User:
+def require_user(credentials: OptionalBearer, s: SettingsDep) -> User:
     if s.auth_mode == "google" and credentials:
         token_hash = _digest(credentials.credentials)
         now = int(time.time())
@@ -214,15 +218,14 @@ def require_user(credentials: HTTPAuthorizationCredentials | None = Depends(bear
     raise HTTPException(401, "Войдите через Google", headers={"WWW-Authenticate": "Bearer"})
 
 
-def require_upload(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-                   s: Settings = Depends(get_settings)) -> User | None:
+def require_upload(credentials: OptionalBearer, s: SettingsDep) -> User | None:
     if s.auth_mode == "google":
         return require_user(credentials, s)
     return None
 
 
-def require_admin(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-                  x_admin_token: str | None = Header(default=None), s: Settings = Depends(get_settings)):
+def require_admin(credentials: OptionalBearer, s: SettingsDep,
+                  x_admin_token: Annotated[str | None, Header()] = None):
     if s.auth_mode == "legacy":
         if not s.admin_token:
             raise HTTPException(503, "Административный API отключён")
@@ -232,23 +235,22 @@ def require_admin(credentials: HTTPAuthorizationCredentials | None = Depends(bea
         raise HTTPException(403, "Нужна роль администратора")
 
 
-def require_history_reader(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
-                           x_admin_token: str | None = Header(default=None),
-                           s: Settings = Depends(get_settings)) -> User | None:
+def require_history_reader(credentials: OptionalBearer, s: SettingsDep,
+                           x_admin_token: Annotated[str | None, Header()] = None) -> User | None:
     if s.auth_mode == "legacy":
-        require_admin(credentials, x_admin_token, s)
+        require_admin(credentials, s, x_admin_token)
         return None
     return require_user(credentials, s)
 
 
 @router.get("/me", response_model=User)
-def me(response: Response, user: User = Depends(require_user)):
+def me(response: Response, user: Annotated[User, Depends(require_user)]):
     response.headers.update(PRIVATE)
     return user
 
 
 @router.post("/logout", status_code=204)
-def logout(credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer()), s: Settings = Depends(get_settings)):
+def logout(credentials: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())], s: SettingsDep):
     with connect(s.db_path) as c:
         c.execute("DELETE FROM sessions WHERE token_hash=?", (_digest(credentials.credentials),))
     return Response(status_code=204, headers=PRIVATE)

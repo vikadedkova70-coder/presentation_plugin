@@ -1,7 +1,7 @@
 """Слой SQLite. Схему БД ведёт Team Lead (Михаил); здесь рабочая минимальная версия."""
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Iterator
 
 from .dedup import FINGERPRINT_VERSION
 from .naming import title_key

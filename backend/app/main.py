@@ -4,22 +4,46 @@ import logging
 import sqlite3
 import zipfile
 import zlib
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Callable, Literal
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from . import auth, db
 from .config import Settings, get_settings
-from .dedup import FINGERPRINT_VERSION, ContentTooLargeError, KeyedLock, content_fingerprints
-from .drive import Drive, DriveClient, DriveError, DriveFileMissing, DriveNameConflict, StubDrive, file_link
+from .dedup import (
+    FINGERPRINT_VERSION,
+    ContentTooLargeError,
+    KeyedLock,
+    content_fingerprints,
+)
+from .drive import (
+    Drive,
+    DriveClient,
+    DriveError,
+    DriveFileMissing,
+    DriveNameConflict,
+    StubDrive,
+    file_link,
+)
 from .naming import drive_filename, title_from_filename, title_key, version_title
 
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -174,6 +198,10 @@ class DriveSyncResponse(BaseModel):
 def get_drive() -> Drive:
     s = get_settings()
     return StubDrive(Path(s.db_path).parent / "stub-files") if s.drive_stub else DriveClient.from_settings(s)
+
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+DriveDep = Annotated[Drive, Depends(get_drive)]
 
 
 @asynccontextmanager
@@ -406,10 +434,13 @@ def health():
 
 @app.get("/api/library", response_model=LibraryResponse)
 def list_library(
-    q: str = Query("", max_length=255), tag: str = Query("", max_length=500),
-    limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
-    s: Settings = Depends(get_settings),
-    user: auth.User = Depends(auth.require_user),
+    *,
+    q: Annotated[str, Query(max_length=255)] = "",
+    tag: Annotated[str, Query(max_length=500)] = "",
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    s: SettingsDep,
+    user: Annotated[auth.User, Depends(auth.require_user)],
 ):
     return db.list_library(s.db_path, q, tag, limit, offset, user.sub, user.role == "admin")
 
@@ -417,9 +448,9 @@ def list_library(
 @app.delete("/api/library/{presentation_id}", status_code=204)
 async def delete_presentation(
     presentation_id: int,
-    user: auth.User = Depends(auth.require_user),
-    s: Settings = Depends(get_settings),
-    drive: Drive = Depends(get_drive),
+    user: Annotated[auth.User, Depends(auth.require_user)],
+    s: SettingsDep,
+    drive: DriveDep,
 ):
     async with _version_lock.hold(str(presentation_id)):
         root = db.get_export(s.db_path, presentation_id)
@@ -455,7 +486,7 @@ class DownloadedPresentation(FileResponse):
 
 @app.get("/api/library/{presentation_id}/file", dependencies=[Depends(auth.require_user)],
          response_class=FileResponse, responses={200: {"content": {PPTX_MIME: {}}}})
-async def library_file(presentation_id: int, s: Settings = Depends(get_settings), drive: Drive = Depends(get_drive)):
+async def library_file(presentation_id: int, s: SettingsDep, drive: DriveDep):
     record = db.library_file(s.db_path, presentation_id)
     if not record:
         raise HTTPException(404, "В библиотеке нет доступной версии презентации")
@@ -485,12 +516,13 @@ async def library_file(presentation_id: int, s: Settings = Depends(get_settings)
 
 @app.get("/api/exports", response_model=HistoryResponse, responses=ADMIN_RESPONSES)
 def list_exports(
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    *,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
     status: Literal["pending", "success", "failed"] | None = None,
     available_only: bool = False,
-    _admin: None = Depends(auth.require_admin),
-    s: Settings = Depends(get_settings),
+    _admin: Annotated[None, Depends(auth.require_admin)],
+    s: SettingsDep,
 ):
     """Журнал загрузок для страницы администратора."""
     return db.list_exports(s.db_path, limit, offset, status, available_only)
@@ -506,9 +538,9 @@ def list_exports(
     },
 )
 async def sync_drive(
-    _admin: None = Depends(auth.require_admin),
-    s: Settings = Depends(get_settings),
-    drive: Drive = Depends(get_drive),
+    _admin: Annotated[None, Depends(auth.require_admin)],
+    s: SettingsDep,
+    drive: DriveDep,
 ):
     if s.drive_stub or not s.google_drive_folder_id:
         raise HTTPException(503, "Для синхронизации задайте Google Drive и GOOGLE_DRIVE_FOLDER_ID")
@@ -571,6 +603,15 @@ def _is_recoverable_upload(s: Settings, item: dict, sha256: str) -> bool:
                 and sha256 == record["sha256"])
 
 
+def _inspect_drive_pptx(path: Path, size: int, max_uncompressed: int) -> tuple[str, str, str]:
+    if size == 0 or not _is_valid_pptx(path):
+        raise ValueError("Файл повреждён или не является презентацией PowerPoint")
+    with path.open("rb") as source:
+        sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+    fingerprint, legacy_fingerprint = content_fingerprints(path, max_uncompressed)
+    return sha256, fingerprint, legacy_fingerprint
+
+
 async def _index_drive_folder(
     s: Settings, drive: Drive, *, log_summary: bool,
 ) -> tuple[DriveSyncResponse, set[str]]:
@@ -601,14 +642,9 @@ async def _index_drive_folder(
             with NamedTemporaryFile(delete=False, suffix=".pptx") as tmp:
                 tmp_path = Path(tmp.name)
             size = await drive.download(file_id, tmp_path, s.max_bytes)
-            if size == 0 or not _is_valid_pptx(tmp_path):
-                raise ValueError("Файл повреждён или не является презентацией PowerPoint")
-            sha = hashlib.sha256()
-            with tmp_path.open("rb") as source:
-                while chunk := source.read(CHUNK):
-                    sha.update(chunk)
-            sha256 = sha.hexdigest()
-            fingerprint, legacy_fingerprint = content_fingerprints(tmp_path, s.max_bytes)
+            sha256, fingerprint, legacy_fingerprint = await asyncio.to_thread(
+                _inspect_drive_pptx, tmp_path, size, s.max_bytes
+            )
             title = (title_from_filename(filename) or "presentation")[:255]
             drive_url = item.get("webViewLink") or file_link(file_id)
             async with _fingerprint_lock.hold(fingerprint):
@@ -673,13 +709,14 @@ async def _index_drive_folder(
 )
 async def create_export(
     request: Request,
-    user: auth.User | None = Depends(auth.require_upload),
-    title: str = Form(..., min_length=1, max_length=255),
-    description: str = Form("", max_length=2000),
-    tags: str = Form("", max_length=500),
-    file: UploadFile = File(...),
-    s: Settings = Depends(get_settings),
-    drive: Drive = Depends(get_drive),
+    user: Annotated[auth.User | None, Depends(auth.require_upload)],
+    *,
+    title: Annotated[str, Form(min_length=1, max_length=255)],
+    description: Annotated[str, Form(max_length=2000)] = "",
+    tags: Annotated[str, Form(max_length=500)] = "",
+    file: Annotated[UploadFile, File()],
+    s: SettingsDep,
+    drive: DriveDep,
 ):
     try:
         cl = int(request.headers.get("content-length", "0"))
@@ -719,12 +756,13 @@ async def create_export(
 )
 async def create_exports_batch(
     request: Request,
-    user: auth.User | None = Depends(auth.require_upload),
-    files: list[UploadFile] = File(default=[]),
-    description: str = Form("", max_length=2000),
-    tags: str = Form("", max_length=500),
-    s: Settings = Depends(get_settings),
-    drive: Drive = Depends(get_drive),
+    user: Annotated[auth.User | None, Depends(auth.require_upload)],
+    *,
+    files: Annotated[list[UploadFile], File(default_factory=list, json_schema_extra={"default": []})],
+    description: Annotated[str, Form(max_length=2000)] = "",
+    tags: Annotated[str, Form(max_length=500)] = "",
+    s: SettingsDep,
+    drive: DriveDep,
 ):
     if not files:
         raise HTTPException(400, "Пакет файлов пуст")
@@ -818,8 +856,8 @@ async def create_exports_batch(
 )
 def get_versions(
     export_id: int,
-    reader: auth.User | None = Depends(auth.require_history_reader),
-    s: Settings = Depends(get_settings),
+    reader: Annotated[auth.User | None, Depends(auth.require_history_reader)],
+    s: SettingsDep,
 ):
     record = db.get_export(s.db_path, export_id)
     if record is None:
@@ -847,11 +885,12 @@ def get_versions(
 )
 async def create_version(
     export_id: int,
-    file: UploadFile = File(...),
-    title: str | None = Form(default=None, min_length=1, max_length=255),
-    _admin: None = Depends(auth.require_admin),
-    s: Settings = Depends(get_settings),
-    drive: Drive = Depends(get_drive),
+    file: Annotated[UploadFile, File()],
+    *,
+    title: Annotated[str | None, Form(min_length=1, max_length=255)] = None,
+    _admin: Annotated[None, Depends(auth.require_admin)],
+    s: SettingsDep,
+    drive: DriveDep,
 ):
     record = db.get_export(s.db_path, export_id)
     if record is None:
@@ -894,8 +933,8 @@ async def create_version(
 async def activate_version(
     export_id: int,
     version_id: int,
-    _admin: None = Depends(auth.require_admin),
-    s: Settings = Depends(get_settings),
+    _admin: Annotated[None, Depends(auth.require_admin)],
+    s: SettingsDep,
 ):
     record = db.get_export(s.db_path, export_id)
     target = db.get_export(s.db_path, version_id)
@@ -928,10 +967,10 @@ async def activate_version(
 )
 async def retry_export(
     export_id: int,
-    file: UploadFile = File(...),
-    _admin: None = Depends(auth.require_admin),
-    s: Settings = Depends(get_settings),
-    drive: Drive = Depends(get_drive),
+    file: Annotated[UploadFile, File()],
+    _admin: Annotated[None, Depends(auth.require_admin)],
+    s: SettingsDep,
+    drive: DriveDep,
 ):
     record = db.get_export(s.db_path, export_id)
     if record is None:

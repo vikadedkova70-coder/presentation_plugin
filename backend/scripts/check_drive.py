@@ -9,10 +9,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import httpx
-from google.auth.transport.requests import Request
-
 from app.config import get_settings
 from app.drive import DriveClient
+from google.auth.transport.requests import Request
 
 s = get_settings()
 client = DriveClient.from_settings(s)
