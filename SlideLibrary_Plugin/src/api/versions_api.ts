@@ -17,7 +17,9 @@ async function exportsRequest(path: string, init?: RequestInit): Promise<Respons
   if (response.status === 503) throw new Error("Синхронизация Google Drive недоступна на сервере.");
   if (response.status === 409) {
     const { detail } = await response.json().catch(() => ({}));
-    throw new Error(typeof detail === "string" ? detail : "Версия недоступна или конфликтует с существующей.");
+    throw new Error(
+      typeof detail === "string" ? detail : "Версия недоступна или конфликтует с существующей."
+    );
   }
   if (!response.ok) throw new LibraryError(response.status);
   return response;
@@ -37,8 +39,10 @@ export async function activateVersion(id: number, versionId: number): Promise<vo
   await exportsRequest(`/${id}/versions/${versionId}/activate`, { method: "POST" });
 }
 
-export async function listJournal(limit: number, offset: number):
-  Promise<{ items: VersionEntry[]; total: number }> {
+export async function listJournal(
+  limit: number,
+  offset: number
+): Promise<{ items: VersionEntry[]; total: number }> {
   return (await exportsRequest(`?limit=${limit}&offset=${offset}`)).json();
 }
 

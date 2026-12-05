@@ -1,6 +1,11 @@
 import type { UserProfile } from "../api/auth_api";
 import { createAdminPanel, createVersionHistory } from "./versions";
-import { deletePresentation, LibraryError, listLibrary, type LibraryItem } from "../api/library_api";
+import {
+  deletePresentation,
+  LibraryError,
+  listLibrary,
+  type LibraryItem,
+} from "../api/library_api";
 import { openLibraryPresentation } from "../office/open_presentation";
 
 const PAGE_SIZE = 20;
@@ -33,8 +38,14 @@ export function initializeLibrary(main: HTMLElement) {
   const status = document.createElement("p");
   status.setAttribute("role", "status");
   const list = document.createElement("ul");
-  const previous = button("Назад", () => { offset -= PAGE_SIZE; void refresh(); });
-  const next = button("Далее", () => { offset += PAGE_SIZE; void refresh(); });
+  const previous = button("Назад", () => {
+    offset -= PAGE_SIZE;
+    void refresh();
+  });
+  const next = button("Далее", () => {
+    offset += PAGE_SIZE;
+    void refresh();
+  });
   const reload = button("Обновить", () => void refresh());
   const admin = document.createElement("div");
   panel.append(title, filters, status, list, previous, next, reload, admin);
@@ -58,11 +69,17 @@ export function initializeLibrary(main: HTMLElement) {
   function renderItem(item: LibraryItem): HTMLLIElement {
     const row = document.createElement("li");
     const text = document.createElement("p");
-    text.textContent = [item.title, item.description, item.tags.join(", ")].filter(Boolean).join(" · ");
-    const open = button("Открыть в PowerPoint", () => void runAction(open, async () => {
-      const result = await openLibraryPresentation(item);
-      return result === "opened" ? "Открыта редактируемая копия." : "Началось скачивание PPTX.";
-    }));
+    text.textContent = [item.title, item.description, item.tags.join(", ")]
+      .filter(Boolean)
+      .join(" · ");
+    const open = button(
+      "Открыть в PowerPoint",
+      () =>
+        void runAction(open, async () => {
+          const result = await openLibraryPresentation(item);
+          return result === "opened" ? "Открыта редактируемая копия." : "Началось скачивание PPTX.";
+        })
+    );
     row.append(text, open);
     if (item.can_delete) {
       const remove = button("Удалить", () => {
@@ -79,7 +96,10 @@ export function initializeLibrary(main: HTMLElement) {
     return row;
   }
 
-  async function runAction(control: HTMLButtonElement, action: () => Promise<string>): Promise<void> {
+  async function runAction(
+    control: HTMLButtonElement,
+    action: () => Promise<string>
+  ): Promise<void> {
     const generation = accessGeneration;
     control.disabled = true;
     try {
@@ -89,7 +109,8 @@ export function initializeLibrary(main: HTMLElement) {
       if (generation !== accessGeneration) return;
       if (error instanceof LibraryError && error.status === 404) await refresh();
       if (generation === accessGeneration) {
-        status.textContent = error instanceof Error ? error.message : "Не удалось выполнить действие.";
+        status.textContent =
+          error instanceof Error ? error.message : "Не удалось выполнить действие.";
       }
     } finally {
       control.disabled = false;
@@ -116,7 +137,8 @@ export function initializeLibrary(main: HTMLElement) {
       status.textContent = result.total ? `Найдено: ${result.total}` : "Презентаций не найдено.";
     } catch (error) {
       if (!current.signal.aborted) {
-        status.textContent = error instanceof Error ? error.message : "Не удалось загрузить каталог.";
+        status.textContent =
+          error instanceof Error ? error.message : "Не удалось загрузить каталог.";
       }
     }
   }

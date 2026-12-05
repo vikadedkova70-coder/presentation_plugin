@@ -6,7 +6,11 @@ function download(blob: Blob, disposition: string, title: string): void {
   const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
   let name = /filename="([^"]+)"/i.exec(disposition)?.[1] || `${title}.pptx`;
   if (encoded) {
-    try { name = decodeURIComponent(encoded); } catch { /* Use the fallback filename. */ }
+    try {
+      name = decodeURIComponent(encoded);
+    } catch {
+      /* Use the fallback filename. */
+    }
   }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -29,10 +33,13 @@ function toBase64(blob: Blob): Promise<string> {
 
 export async function openLibraryPresentation(item: LibraryItem): Promise<"opened" | "downloaded"> {
   const { blob, disposition } = await getPresentationFile(item.presentation_id);
-  if (blob.size <= MAX_OPEN_BYTES && typeof PowerPoint !== "undefined" &&
-      typeof Office !== "undefined" &&
-      Office.context?.requirements?.isSetSupported("PowerPointApi", "1.1") &&
-      typeof PowerPoint.createPresentation === "function") {
+  if (
+    blob.size <= MAX_OPEN_BYTES &&
+    typeof PowerPoint !== "undefined" &&
+    typeof Office !== "undefined" &&
+    Office.context?.requirements?.isSetSupported("PowerPointApi", "1.1") &&
+    typeof PowerPoint.createPresentation === "function"
+  ) {
     await PowerPoint.createPresentation(await toBase64(blob));
     return "opened";
   }

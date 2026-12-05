@@ -1,7 +1,10 @@
 import { authEvents, getAuthMode, getProfile, logout, type UserProfile } from "../api/auth_api";
 import { signInWithGoogle } from "../office/google_login";
 
-export async function initializeAuth(main: HTMLElement, onAccess: (role: UserProfile["role"] | null) => void): Promise<void> {
+export async function initializeAuth(
+  main: HTMLElement,
+  onAccess: (role: UserProfile["role"] | null) => void
+): Promise<void> {
   const panel = document.createElement("section");
   const status = document.createElement("p");
   status.setAttribute("role", "status");
@@ -30,7 +33,7 @@ export async function initializeAuth(main: HTMLElement, onAccess: (role: UserPro
     status.textContent = "Проверка режима входа…";
     action.disabled = true;
     try {
-      if (await getAuthMode() === "legacy") {
+      if ((await getAuthMode()) === "legacy") {
         panel.remove();
         main.inert = false;
         return;
@@ -66,7 +69,8 @@ export async function initializeAuth(main: HTMLElement, onAccess: (role: UserPro
       }
     } catch (error) {
       if (sessionExpired) return;
-      status.textContent = error instanceof Error ? error.message : "Не удалось завершить действие.";
+      status.textContent =
+        error instanceof Error ? error.message : "Не удалось завершить действие.";
     } finally {
       action.disabled = false;
     }

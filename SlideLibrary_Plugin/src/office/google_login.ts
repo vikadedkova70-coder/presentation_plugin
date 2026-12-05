@@ -1,7 +1,10 @@
 import { exchangeGoogleCode, startGoogleLogin } from "../api/auth_api";
 
 function base64Url(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
 }
 
 function readLoginCode(url: URL, state: string): Promise<string> {
@@ -13,10 +16,13 @@ function readLoginCode(url: URL, state: string): Promise<string> {
       }
 
       const dialog = result.value;
-      const timeout = window.setTimeout(() => {
-        dialog.close();
-        reject(new Error("Время ожидания входа истекло."));
-      }, 10 * 60 * 1000);
+      const timeout = window.setTimeout(
+        () => {
+          dialog.close();
+          reject(new Error("Время ожидания входа истекло."));
+        },
+        10 * 60 * 1000
+      );
 
       dialog.addEventHandler(Office.EventType.DialogEventReceived, () => {
         window.clearTimeout(timeout);
@@ -28,9 +34,14 @@ function readLoginCode(url: URL, state: string): Promise<string> {
         window.clearTimeout(timeout);
         try {
           const message = JSON.parse(args.message);
-          if ((args.origin && args.origin !== url.origin) ||
-              message.type !== "google-login" || message.state !== state ||
-              message.error || typeof message.code !== "string" || !message.code) {
+          if (
+            (args.origin && args.origin !== url.origin) ||
+            message.type !== "google-login" ||
+            message.state !== state ||
+            message.error ||
+            typeof message.code !== "string" ||
+            !message.code
+          ) {
             throw new Error("Вход отменён или получен неверный ответ.");
           }
           resolve(message.code);
@@ -55,4 +66,3 @@ export async function signInWithGoogle() {
   const code = await readLoginCode(url, state);
   return exchangeGoogleCode(code, state, verifier);
 }
-

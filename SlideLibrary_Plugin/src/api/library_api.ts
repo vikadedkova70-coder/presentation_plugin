@@ -11,10 +11,15 @@ export interface LibraryItem {
 
 export class LibraryError extends Error {
   constructor(public readonly status: number) {
-    super(status === 403 ? "У вас нет прав на это действие."
-      : status === 502 ? "Google Drive временно недоступен. Повторите действие."
-      : status === 404 ? "Файл больше недоступен."
-      : `Запрос к библиотеке завершился ошибкой (HTTP ${status}).`);
+    super(
+      status === 403
+        ? "У вас нет прав на это действие."
+        : status === 502
+          ? "Google Drive временно недоступен. Повторите действие."
+          : status === 404
+            ? "Файл больше недоступен."
+            : `Запрос к библиотеке завершился ошибкой (HTTP ${status}).`
+    );
   }
 }
 
@@ -24,8 +29,13 @@ async function libraryRequest(path: string, init?: RequestInit): Promise<Respons
   return response;
 }
 
-export async function listLibrary(q: string, tag: string, limit: number, offset: number, signal: AbortSignal):
-  Promise<{ items: LibraryItem[]; total: number }> {
+export async function listLibrary(
+  q: string,
+  tag: string,
+  limit: number,
+  offset: number,
+  signal: AbortSignal
+): Promise<{ items: LibraryItem[]; total: number }> {
   const query = new URLSearchParams({ q, tag, limit: String(limit), offset: String(offset) });
   return (await libraryRequest(`?${query}`, { signal })).json();
 }

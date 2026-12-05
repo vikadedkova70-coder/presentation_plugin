@@ -36,11 +36,13 @@ export async function getAuthMode(): Promise<AuthMode> {
 }
 
 async function postJson<T>(path: string, data: object): Promise<T> {
-  const response = await requireSuccess(await sessionFetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  }));
+  const response = await requireSuccess(
+    await sessionFetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    })
+  );
   return response.json();
 }
 
@@ -52,7 +54,9 @@ export function startGoogleLogin(challenge: string) {
 
 export async function exchangeGoogleCode(code: string, state: string, verifier: string) {
   const session = await postJson<{ access_token: string; user: UserProfile }>("/api/auth/session", {
-    code, state, code_verifier: verifier,
+    code,
+    state,
+    code_verifier: verifier,
   });
   accessToken = session.access_token;
   return session.user;
@@ -68,4 +72,3 @@ export async function logout(): Promise<void> {
   if (response.status !== 401) await requireSuccess(response);
   accessToken = undefined;
 }
-

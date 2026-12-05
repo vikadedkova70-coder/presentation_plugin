@@ -1,4 +1,11 @@
-import { activateVersion, listJournal, listVersions, syncDrive, uploadVersion, type VersionEntry } from "../api/versions_api";
+import {
+  activateVersion,
+  listJournal,
+  listVersions,
+  syncDrive,
+  uploadVersion,
+  type VersionEntry,
+} from "../api/versions_api";
 import type { LibraryItem } from "../api/library_api";
 import { validatePresentationFile } from "../validation/validation";
 
@@ -16,7 +23,11 @@ function statusLine(): HTMLParagraphElement {
   return status;
 }
 
-async function run(control: HTMLButtonElement, status: HTMLElement, action: () => Promise<void>): Promise<void> {
+async function run(
+  control: HTMLButtonElement,
+  status: HTMLElement,
+  action: () => Promise<void>
+): Promise<void> {
   control.disabled = true;
   status.textContent = "Выполняется…";
   try {
@@ -36,10 +47,16 @@ function describe(entry: VersionEntry): string {
     entry.is_active ? "активная" : "",
     new Date(entry.created_at).toLocaleString("ru-RU"),
     entry.error,
-  ].filter(Boolean).join(" · ");
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
-export function createVersionHistory(item: LibraryItem, isAdmin: boolean, refresh: () => Promise<void>): HTMLElement {
+export function createVersionHistory(
+  item: LibraryItem,
+  isAdmin: boolean,
+  refresh: () => Promise<void>
+): HTMLElement {
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   summary.textContent = "История версий";
@@ -59,18 +76,31 @@ export function createVersionHistory(item: LibraryItem, isAdmin: boolean, refres
 
   async function load(): Promise<void> {
     const { versions } = await listVersions(item.presentation_id);
-    entries.replaceChildren(...versions.map((version) => {
-      const row = document.createElement("li");
-      row.textContent = describe(version);
-      if (isAdmin && version.status === "success" && !version.is_active && !version.drive_unavailable_at) {
-        row.append(button("Сделать активной", (control) => void perform(control, async () => {
-          await activateVersion(item.presentation_id, version.id);
-          await refresh();
-          if (details.isConnected) await load();
-        })));
-      }
-      return row;
-    }));
+    entries.replaceChildren(
+      ...versions.map((version) => {
+        const row = document.createElement("li");
+        row.textContent = describe(version);
+        if (
+          isAdmin &&
+          version.status === "success" &&
+          !version.is_active &&
+          !version.drive_unavailable_at
+        ) {
+          row.append(
+            button(
+              "Сделать активной",
+              (control) =>
+                void perform(control, async () => {
+                  await activateVersion(item.presentation_id, version.id);
+                  await refresh();
+                  if (details.isConnected) await load();
+                })
+            )
+          );
+        }
+        return row;
+      })
+    );
     status.textContent = versions.length ? "" : "Версий пока нет.";
   }
 
@@ -84,15 +114,19 @@ export function createVersionHistory(item: LibraryItem, isAdmin: boolean, refres
     input.type = "file";
     input.accept = ".pptx";
     input.setAttribute("aria-label", "Файл новой версии PPTX");
-    const upload = button("Загрузить новую версию", (control) => void perform(control, async () => {
-      const file = input.files?.[0];
-      if (!file || !/\.pptx$/i.test(file.name)) throw new Error("Выберите файл .pptx.");
-      await validatePresentationFile(file);
-      await uploadVersion(item.presentation_id, file);
-      input.value = "";
-      await refresh();
-      if (details.isConnected) await load();
-    }));
+    const upload = button(
+      "Загрузить новую версию",
+      (control) =>
+        void perform(control, async () => {
+          const file = input.files?.[0];
+          if (!file || !/\.pptx$/i.test(file.name)) throw new Error("Выберите файл .pptx.");
+          await validatePresentationFile(file);
+          await uploadVersion(item.presentation_id, file);
+          input.value = "";
+          await refresh();
+          if (details.isConnected) await load();
+        })
+    );
     details.append(input, upload);
   }
   return details;
@@ -117,11 +151,13 @@ export function createAdminPanel(refresh: () => Promise<void>): HTMLElement {
     await run(control, journalStatus, async () => {
       const { items, total } = await listJournal(limit, target);
       offset = target;
-      entries.replaceChildren(...items.map((entry) => {
-        const row = document.createElement("li");
-        row.textContent = describe(entry);
-        return row;
-      }));
+      entries.replaceChildren(
+        ...items.map((entry) => {
+          const row = document.createElement("li");
+          row.textContent = describe(entry);
+          return row;
+        })
+      );
       previous.hidden = offset === 0;
       next.hidden = offset + limit >= total;
       journalStatus.textContent = total ? `Записей: ${total}` : "Записей пока нет.";
@@ -130,8 +166,14 @@ export function createAdminPanel(refresh: () => Promise<void>): HTMLElement {
   }
 
   const reload = button("Обновить журнал", (control) => void load(control, offset));
-  const previous = button("Предыдущая страница журнала", (control) => void load(control, offset - limit));
-  const next = button("Следующая страница журнала", (control) => void load(control, offset + limit));
+  const previous = button(
+    "Предыдущая страница журнала",
+    (control) => void load(control, offset - limit)
+  );
+  const next = button(
+    "Следующая страница журнала",
+    (control) => void load(control, offset + limit)
+  );
   previous.hidden = next.hidden = true;
   journal.append(summary, journalStatus, entries, reload, previous, next);
   journal.ontoggle = () => {
@@ -139,14 +181,18 @@ export function createAdminPanel(refresh: () => Promise<void>): HTMLElement {
   };
 
   const syncStatus = statusLine();
-  const sync = button("Синхронизировать с Google Drive", (control) => void run(control, syncStatus, async () => {
-    const result = await syncDrive();
-    syncStatus.textContent = `Импортировано: ${result.imported}. Дубликатов: ${result.duplicates}. Недоступно: ${result.unavailable}. Ошибок: ${result.failed}.`;
-    const errors = result.errors.map(({ filename, error }) => `${filename}: ${error}`);
-    if (errors.length) syncStatus.append(" ", errors.join(" · "));
-    await refresh();
-    if (panel.isConnected && journal.open) await load(reload, 0);
-  }));
+  const sync = button(
+    "Синхронизировать с Google Drive",
+    (control) =>
+      void run(control, syncStatus, async () => {
+        const result = await syncDrive();
+        syncStatus.textContent = `Импортировано: ${result.imported}. Дубликатов: ${result.duplicates}. Недоступно: ${result.unavailable}. Ошибок: ${result.failed}.`;
+        const errors = result.errors.map(({ filename, error }) => `${filename}: ${error}`);
+        if (errors.length) syncStatus.append(" ", errors.join(" · "));
+        await refresh();
+        if (panel.isConnected && journal.open) await load(reload, 0);
+      })
+  );
   panel.append(title, journal, sync, syncStatus);
   return panel;
 }
