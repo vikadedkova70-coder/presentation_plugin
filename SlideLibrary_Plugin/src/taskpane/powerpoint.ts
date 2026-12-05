@@ -1,3 +1,5 @@
+import { initializeLibrary } from "./library";
+import { initializeAuth } from "./auth";
 import { getPresentationBlob, getSavedBaseName } from "../office/presentation";
 import type { PresentationFileData } from "../office/presentation";
 import {
@@ -26,12 +28,19 @@ interface SelectedBatchFile {
 let batchFiles: SelectedBatchFile[] = [];
 let isBatchUploading = false;
 let isUiInitialized = false;
+let library: ReturnType<typeof initializeLibrary> | undefined;
 
 function bootstrapTaskpane(): void {
   if (isUiInitialized) {
     return;
   }
   isUiInitialized = true;
+
+  const main = document.querySelector<HTMLElement>("main");
+  if (main) {
+    library = initializeLibrary(main);
+    void initializeAuth(main, library.setAvailable);
+  }
 
   document.getElementById("export-form")?.addEventListener("submit", handleExportSubmit);
   initModeTabs();
@@ -386,6 +395,7 @@ async function handleBatchUploadSubmit(event: Event): Promise<void> {
       tags: normalized.tags,
     });
 
+    if (result.succeeded > 0) void library?.refresh();
     renderBatchResults(filesToUpload, result);
 
     if (result.failed === 0 && result.duplicates === 0) {
@@ -603,6 +613,7 @@ async function handleExportSubmit(event: Event): Promise<void> {
 
     updateStatus("Отправка презентации в Google Drive...", "info");
     const result = await uploadPresentation(buildExportFormData(file, form));
+    void library?.refresh();
 
     updateStatus("Презентация успешно сохранена в Google Drive.", "success");
     showResultLink(result.drive_url, "Открыть в Google Drive");
