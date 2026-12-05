@@ -1,3 +1,4 @@
+import { initializeAuth } from "./auth";
 import { getPresentationBlob, getSavedBaseName } from "../office/presentation";
 import type { PresentationFileData } from "../office/presentation";
 import {
@@ -32,6 +33,9 @@ function bootstrapTaskpane(): void {
     return;
   }
   isUiInitialized = true;
+
+  const main = document.querySelector<HTMLElement>("main");
+  if (main) void initializeAuth(main);
 
   document.getElementById("export-form")?.addEventListener("submit", handleExportSubmit);
   initModeTabs();
