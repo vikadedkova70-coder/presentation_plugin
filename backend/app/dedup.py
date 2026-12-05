@@ -21,17 +21,18 @@ from xml.etree import ElementTree as ET
 VOLATILE_PREFIXES = ("docProps/",)
 VOLATILE_NAMES = frozenset({"ppt/revisionInfo.xml"})
 VIEW_PARTS = frozenset({"ppt/viewProps.xml", "ppt/_rels/viewProps.xml.rels"})
-FINGERPRINT_VERSION = 4
+FINGERPRINT_VERSION = 5
 NORMALIZED_XML_PART = re.compile(
-    r"ppt/(?:slides/slide|slideLayouts/slideLayout|slideMasters/slideMaster|"
+    r"ppt/(?:(?:presentation|presProps)|(?:slides/slide|slideLayouts/slideLayout|slideMasters/slideMaster|"
     r"notesSlides/notesSlide|notesMasters/notesMaster|handoutMasters/handoutMaster|"
-    r"webextensions/webextension)[0-9]+\.xml\Z"
+    r"webextensions/webextension)[0-9]+)\.xml\Z"
 )
 PRESENTATION = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 WEB_EXTENSION = "{http://schemas.microsoft.com/office/webextensions/webextension/2010/11}"
 WEB_EXTENSION_CONTENT = {WEB_EXTENSION + "bindings", WEB_EXTENSION + "snapshot", DRAWING + "extLst"}
 POWERPOINT_2010 = "{http://schemas.microsoft.com/office/powerpoint/2010/main}"
+SLIDE_GUIDE_LIST = "{http://schemas.microsoft.com/office/powerpoint/2012/main}sldGuideLst"
 SHAPE_CREATION_ID = "{http://schemas.microsoft.com/office/drawing/2014/main}creationId"
 SLIDE_EDITOR_IDS = {POWERPOINT_2010 + "creationId", POWERPOINT_2010 + "modId"}
 DRAWING_ROOTS = {PRESENTATION + name for name in (
@@ -44,6 +45,22 @@ PROOFING_ATTRIBUTES = {"dirty", "err", "smtClean"}
 LANGUAGE_ATTRIBUTES = {"lang", "altLang"}
 
 READ_CHUNK = 1024 * 1024
+
+# PowerPoint may write these default show settings explicitly or omit the block.
+DEFAULT_SHOW_PROPERTIES = ET.fromstring(f"""
+<p:showPr xmlns:p="{PRESENTATION[1:-1]}" xmlns:a="{DRAWING[1:-1]}"
+          xmlns:p14="{POWERPOINT_2010[1:-1]}" showNarration="1">
+  <p:present/><p:sldAll/><p:penClr><a:prstClr val="red"/></p:penClr>
+  <p:extLst>
+    <p:ext uri="{{EC167BDD-8182-4AB7-AECC-EB403E3ABB37}}">
+      <p14:laserClr><a:srgbClr val="FF0000"/></p14:laserClr>
+    </p:ext>
+    <p:ext uri="{{2FDB2607-1784-4EEB-B798-7EB5836EED8A}}">
+      <p14:showMediaCtrls val="1"/>
+    </p:ext>
+  </p:extLst>
+</p:showPr>
+""")
 
 
 class ContentTooLargeError(Exception):
@@ -86,6 +103,26 @@ def _remove_editor_ids(root: ET.Element, *, preserve_shape_ids: bool) -> None:
                     parents[extension_list].remove(extension_list)
 
 
+def _xml_signature(element: ET.Element) -> tuple:
+    return (element.tag, element.attrib, (element.text or "").strip(),
+            tuple((_xml_signature(child), (child.tail or "").strip()) for child in element))
+
+
+def _remove_empty_guides(root: ET.Element) -> None:
+    ext_list = root.find(PRESENTATION + "extLst")
+    if ext_list is None:
+        return
+    for extension in list(ext_list):
+        if (extension.tag == PRESENTATION + "ext" and len(extension) == 1
+                and extension.attrib == {"uri": "{EFAFB233-063F-42B5-8137-9DF3F51BA10A}"}
+                and _xml_signature(extension[0]) == (SLIDE_GUIDE_LIST, {}, "", ())
+                and not (extension.text or "").strip() and not (extension[0].tail or "").strip()
+                and not (extension.tail or "").strip()):
+            ext_list.remove(extension)
+    if not len(ext_list) and not ext_list.attrib and not (ext_list.text or "").strip():
+        root.remove(ext_list)
+
+
 def _normalize_xml_part(data: bytes, *, preserve_shape_ids: bool) -> bytes:
     try:
         root = ET.fromstring(data, parser=ET.XMLParser(target=_DrawingTreeBuilder()))
@@ -99,6 +136,14 @@ def _normalize_xml_part(data: bytes, *, preserve_shape_ids: bool) -> bytes:
         ):
             return data
         root.attrib.pop("id", None)
+        return ET.tostring(root, encoding="utf-8")
+    if root.tag == PRESENTATION + "presentation":
+        _remove_empty_guides(root)
+        return ET.tostring(root, encoding="utf-8")
+    if root.tag == PRESENTATION + "presentationPr":
+        show = root.find(PRESENTATION + "showPr")
+        if show is not None and _xml_signature(show) == _xml_signature(DEFAULT_SHOW_PROPERTIES):
+            root.remove(show)
         return ET.tostring(root, encoding="utf-8")
     if root.tag not in DRAWING_ROOTS:
         return data

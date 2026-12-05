@@ -55,9 +55,18 @@ def test_success(client, fake_drive):
 def test_duplicate_returns_409_with_link(client):
     data = make_pptx("dup")
     assert post(client, data).status_code == 201
-    r = post(client, data)
+    r = post(client, data, title="Другое название")
     assert r.status_code == 409
     assert r.json()["detail"]["drive_url"]
+
+
+def test_title_conflict_has_priority_for_identical_files(client, fake_drive):
+    data = make_pptx("both-conflicts")
+    assert post(client, data, title="Приоритет названия").status_code == 201
+    result = post(client, data, title="ПРИОРИТЕТ НАЗВАНИЯ")
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "TITLE_CONFLICT"
+    assert fake_drive.calls == 1
 
 
 def test_sync_drive_imports_existing_files_and_is_idempotent(client, fake_drive):
@@ -124,7 +133,7 @@ def test_concurrent_duplicate_returns_one_success_and_one_link(client, fake_driv
     fake_drive.delay = 0.05
     data = make_pptx("concurrent")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda _: post(client, data), range(2)))
+        responses = list(pool.map(lambda i: post(client, data, title=f"Parallel {i}"), range(2)))
     assert sorted(response.status_code for response in responses) == [201, 409]
     duplicate = next(response for response in responses if response.status_code == 409)
     success = next(response for response in responses if response.status_code == 201)
@@ -395,7 +404,7 @@ def test_deleted_drive_file_is_replaced_on_next_upload(indexed_drive):
         assert archived["drive_url"] is None and not archived["is_active"]
         library = client.get("/api/exports?available_only=true", headers=ADMIN).json()
         assert [item["id"] for item in library["items"]] == [replacement.json()["id"]]
-        duplicate = post(client, data)
+        duplicate = post(client, data, title="Дубликат восстановленной загрузки")
         assert duplicate.status_code == 409
         assert duplicate.json()["detail"]["drive_url"] == replacement.json()["drive_url"]
 
@@ -424,9 +433,59 @@ def test_drive_monitor_updates_sqlite_without_export(indexed_drive, monkeypatch)
         indexed_drive.unavailable_files.remove(file_id)
         indexed_drive.presentation_bytes[file_id] = data
         indexed_drive.presentations = [{"id": file_id, "name": "Restored.pptx"}]
-        assert client.post("/api/exports/sync-drive", headers=ADMIN).status_code == 200
-        items = client.get("/api/exports?available_only=true", headers=ADMIN).json()["items"]
-        assert {item["id"] for item in items} == {original["id"], accessible["id"]}
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            items = client.get("/api/exports?available_only=true", headers=ADMIN).json()["items"]
+            if {item["id"] for item in items} == {original["id"], accessible["id"]}:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("Drive monitor did not restore the presentation")
+
+
+def test_upload_checks_files_added_directly_to_drive_after_startup(indexed_drive):
+    original = make_resaved_pptx("direct-to-drive", "original")
+    reopened = make_resaved_pptx("direct-to-drive", "reopened", last_view="sldSorterView")
+    with TestClient(app) as client:
+        indexed_drive.presentation_bytes.update(manual=original, copy=original)
+        indexed_drive.presentations = [
+            {"id": "manual", "name": "Drive original.pptx", "sha256Checksum": hashlib.sha256(original).hexdigest()},
+            {"id": "copy", "name": "Drive copy.pptx", "sha256Checksum": hashlib.sha256(original).hexdigest()},
+        ]
+        existing_name = post(client, reopened, title="Drive copy")
+        assert existing_name.status_code == 409
+        assert existing_name.json()["detail"]["code"] == "TITLE_CONFLICT"
+        free_name = post(client, reopened, title="Free title")
+        assert free_name.status_code == 409
+        assert free_name.json()["detail"]["drive_url"].endswith("/manual/view")
+        assert indexed_drive.calls == 0
+
+        # If the indexed copy is deleted, the remaining copy can still block an upload.
+        indexed_drive.presentations.pop(0)
+        indexed_drive.unavailable_files.add("manual")
+        remaining_copy = post(client, reopened, title="Still free")
+        assert remaining_copy.status_code == 409
+        assert remaining_copy.json()["detail"]["drive_url"].endswith("/copy/view")
+
+
+def test_drive_refresh_does_not_consume_a_recoverable_failed_upload(indexed_drive):
+    data = make_pptx("real-drive-retry")
+    with TestClient(app) as client:
+        indexed_drive.fail_after_accept = True
+        assert post(client, data, title="Recover after scan").status_code == 502
+        failed = client.get("/api/exports?status=failed", headers=ADMIN).json()["items"][0]
+        marker, info = next(iter(indexed_drive.files.items()))
+        indexed_drive.presentation_bytes[info["id"]] = data
+        indexed_drive.presentations = [{
+            "id": info["id"], "name": "Recover after scan.pptx",
+            "sha256Checksum": hashlib.sha256(data).hexdigest(), "appProperties": {"backend_export_id": marker},
+        }]
+        assert client.post("/api/exports/sync-drive", headers=ADMIN).json()["imported"] == 0
+        indexed_drive.fail_after_accept = False
+        reply = client.post(f"/api/exports/{failed['id']}/retry", headers=ADMIN,
+                            files={"file": ("recover.pptx", data, PPTX)})
+        assert reply.status_code == 200
+        assert indexed_drive.calls == 1
 
 
 def test_wrong_extension_415(client):
@@ -536,9 +595,10 @@ def test_batch_duplicate_returns_existing_link(client):
 
 
 def test_batch_name_conflict_requests_rename_without_marking_content_as_duplicate(client):
+    data = make_pptx("batch-title-identical")
     response = post_batch(client, [
-        ("Итоги.pptx", make_pptx("batch-title-first"), PPTX),
-        ("итоги.pptx", make_pptx("batch-title-second"), PPTX),
+        ("Итоги.pptx", data, PPTX),
+        ("итоги.pptx", data, PPTX),
     ])
     assert response.status_code == 207
     assert response.json()["duplicates"] == 0

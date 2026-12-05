@@ -227,7 +227,7 @@ class DriveClient:
                         "includeItemsFromAllDrives": "true",
                         "fields": (
                             "nextPageToken,incompleteSearch,files(id,name,mimeType,webViewLink,"
-                            "description,sha256Checksum)"
+                            "description,sha256Checksum,appProperties)"
                         ),
                     }
                     if drive_id := folder.get("driveId"):

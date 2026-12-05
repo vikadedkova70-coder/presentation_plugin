@@ -47,6 +47,38 @@ def test_fingerprint_changes_with_slide_content(tmp_path):
     assert content_fingerprint(a, 10**9) != content_fingerprint(b, 10**9)
 
 
+def test_fingerprint_ignores_only_default_show_settings_and_empty_guides(tmp_path):
+    p = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    p14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+    p15 = "http://schemas.microsoft.com/office/powerpoint/2012/main"
+    guides = f"""<p:extLst><p:ext uri="{{EFAFB233-063F-42B5-8137-9DF3F51BA10A}}">
+        <p15:sldGuideLst xmlns:p15="{p15}"/></p:ext></p:extLst>"""
+    show = """<p:showPr showNarration="1"><p:present/><p:sldAll/>
+        <p:penClr><a:prstClr val="red"/></p:penClr>
+        <p:extLst><p:ext uri="{EC167BDD-8182-4AB7-AECC-EB403E3ABB37}">
+        <p14:laserClr><a:srgbClr val="FF0000"/></p14:laserClr></p:ext>
+        <p:ext uri="{2FDB2607-1784-4EEB-B798-7EB5836EED8A}">
+        <p14:showMediaCtrls val="1"/></p:ext></p:extLst></p:showPr>"""
+
+    def fingerprint(name, guides_xml="", show_xml="", text="1"):
+        path = tmp_path / name
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("ppt/presentation.xml", f'<p:presentation xmlns:p="{p}">{guides_xml}</p:presentation>')
+            archive.writestr("ppt/presProps.xml",
+                             f'<p:presentationPr xmlns:p="{p}" xmlns:a="{a}" xmlns:p14="{p14}">'
+                             f'{show_xml}</p:presentationPr>')
+            archive.writestr("ppt/slides/slide1.xml", f"<s>{text}</s>")
+        return content_fingerprint(path, 10**9)
+
+    base = fingerprint("first.pptx")
+    assert fingerprint("reopened.pptx", guides, show) == base
+    assert fingerprint("changed-text.pptx", guides, show, "2") != base
+    assert fingerprint("changed-show.pptx", guides, show.replace('val="red"', 'val="blue"')) != base
+    nonempty_guides = guides.replace('/></p:ext>', '><p15:guide pos="100"/></p15:sldGuideLst></p:ext>')
+    assert fingerprint("changed-guides.pptx", nonempty_guides, show) != base
+
+
 def test_keyed_lock_serializes_and_cleans_up():
     lock = KeyedLock()
     order = []
