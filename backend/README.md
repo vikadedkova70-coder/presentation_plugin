@@ -8,7 +8,7 @@ FastAPI-сервис: принимает `.pptx` из плагина PowerPoint,
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
-cp .env.example .env          # DRIVE_STUB=true — Google не нужен
+cp .env.example .env          # DRIVE_STUB=true использует локальное хранилище файлов
 uvicorn app.main:app --reload --port 8000
 pytest -q
 ```
@@ -20,23 +20,26 @@ Swagger: http://localhost:8000/docs
 | GET | `/health` | проверка живости |
 | POST | `/api/exports` | multipart: `title`*, `description`, `tags` (через запятую), `file`* (.pptx) |
 | POST | `/api/exports/batch` | multipart: повторяющиеся `files`, общие `description` и `tags`; до 10 файлов и `MAX_UPLOAD_MB` суммарно |
-| GET | `/api/exports?limit=100&offset=0` | журнал. `available_only=true` показывает доступные файлы. Требует `X-Admin-Token` |
-| POST | `/api/exports/sync-drive` | импорт существующих `.pptx` из `GOOGLE_DRIVE_FOLDER_ID` в SQLite; требует `X-Admin-Token` |
-| POST | `/api/exports/{id}/versions` | загрузить следующую версию; требует `X-Admin-Token` |
-| GET | `/api/exports/{id}/versions` | список версий; требует `X-Admin-Token` |
-| POST | `/api/exports/{id}/versions/{version_id}/activate` | переключить активную версию без перезаписи Drive; требует `X-Admin-Token` |
-| POST | `/api/exports/{id}/retry` | повторить failed-загрузку с тем же отпечатком; требует `X-Admin-Token` |
+| GET | `/api/library` | доступные активные версии, поиск и фильтр по тегу |
+| GET | `/api/library/{presentation_id}/file` | скачать активную версию PPTX |
+| DELETE | `/api/library/{presentation_id}` | переместить все версии в корзину Drive, владелец или администратор |
+| GET | `/api/exports?limit=100&offset=0` | журнал администратора |
+| POST | `/api/exports/sync-drive` | импорт существующих PPTX, администратор |
+| POST | `/api/exports/{id}/versions` | загрузить следующую версию, администратор |
+| GET | `/api/exports/{id}/versions` | история версий |
+| POST | `/api/exports/{id}/versions/{version_id}/activate` | выбрать активную версию, администратор |
+| POST | `/api/exports/{id}/retry` | повторить неудачную загрузку, администратор |
 
-Административные маршруты выключены с `503`, если не задан `ADMIN_TOKEN`. Токен нельзя помещать
-в клиентский плагин. Папки и permissions API не предоставляются: используется серверная папка
-`GOOGLE_DRIVE_FOLDER_ID`, пока не согласована безопасная пользовательская авторизация.
+По умолчанию библиотека и экспорт требуют входа через Google. Списки участников и администраторов
+настраиваются на сервере. Порядок входа для разработчика панели описан в [контракте API](../docs/api-contract.md).
+Переход со старой панели и настройка двух отдельных подключений к Google описаны в [инструкции деплоя](../docs/deploy.md).
 
 При `DRIVE_STUB=false` и заданном `GOOGLE_DRIVE_FOLDER_ID` сервер при каждом старте индексирует
 `.pptx` непосредственно в этой папке перед приёмом запросов. При первом запуске скачивает ещё не
 проиндексированные файлы, добавляет их метаданные в SQLite и дополняет прежние записи новым
 отпечатком. При совпадении Drive ID и контрольной суммы повторное скачивание не требуется.
 Для импорта файлов, добавленных во время работы сервера, администратор может вызвать
-`POST /api/exports/sync-drive` с `X-Admin-Token`.
+`POST /api/exports/sync-drive` со своей сессией.
 
 Раз в минуту сервер сверяет доступность записей с Google Drive. Перед ответом `409` он также
 проверяет конкретный файл. Если файл в корзине или Drive отвечает `404`, запись получает дату
@@ -110,14 +113,15 @@ ls -l data/slidoteka.db
 защищённый маршрут с доменом из `.env`:
 
 ```bash
-read -rsp 'ADMIN_TOKEN: ' ADMIN_TOKEN; echo
-curl -fsS -X POST -H "X-Admin-Token: ${ADMIN_TOKEN}" https://<DOMAIN>/api/exports/sync-drive
-unset ADMIN_TOKEN
+DOMAIN=$(docker compose exec -T caddy printenv DOMAIN)
+read -rsp 'Bearer token: ' SESSION_TOKEN; echo
+curl -fsS -X POST -H "Authorization: Bearer ${SESSION_TOKEN}" "https://${DOMAIN}/api/exports/sync-drive"
+unset SESSION_TOKEN
 ```
 
 Ответ содержит `imported`, `duplicates`, `unavailable` и `failed`. Список презентаций доступен
 в Swagger `https://<DOMAIN>/docs` через `GET /api/exports` с `available_only=true` и заголовком
-`X-Admin-Token`. При первом старте API будет готов после сканирования папки. Если Google Drive
+`Authorization: Bearer <токен администратора>`. При первом старте API будет готов после сканирования папки. Если Google Drive
 не отдаёт список файлов, Compose повторит запуск. Ошибки отдельных файлов видны в логах API.
 
 Поле `total` с фильтром `available_only=true` показывает число доступных записей. ID проставляются
@@ -126,7 +130,7 @@ unset ADMIN_TOKEN
 ## Деплой на VPS (Docker Compose + Caddy, HTTPS автоматически)
 ```bash
 git clone <repo> /opt/slidoteka && cd /opt/slidoteka/backend
-cp .env.example .env && nano .env     # DOMAIN, CORS_ORIGINS=https://<DOMAIN>, ADMIN_TOKEN, DRIVE_STUB...
+cp .env.example .env && nano .env     # DOMAIN, CORS_ORIGINS, AUTH_*, DRIVE_STUB...
 docker compose up -d --build
 curl https://<DOMAIN>/health
 ```

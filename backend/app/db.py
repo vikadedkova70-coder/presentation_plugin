@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS exports (
     size_bytes    INTEGER,
     status        TEXT NOT NULL CHECK (status IN ('pending','success','failed')),
     presentation_id INTEGER,
+    owner_subject TEXT,
+    deleted_at TEXT,
+    deleted_by TEXT,
     version_number INTEGER NOT NULL DEFAULT 1,
     is_active     INTEGER NOT NULL DEFAULT 1,
     retry_count   INTEGER NOT NULL DEFAULT 0,
@@ -33,6 +36,14 @@ CREATE TABLE IF NOT EXISTS exports (
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS ix_exports_created ON exports(created_at DESC);
+CREATE TABLE IF NOT EXISTS login_attempts (
+    state TEXT PRIMARY KEY, challenge TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY, subject TEXT NOT NULL, email TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_sessions_expiry ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS ix_login_attempts_expiry ON login_attempts(expires_at);
 """
 
 
@@ -55,6 +66,11 @@ def init_db(db_path: str) -> None:
         c.executescript(SCHEMA)
         c.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in c.execute("PRAGMA table_info(exports)")}
+        for column in ("owner_subject", "deleted_at", "deleted_by"):
+            if column not in columns:
+                c.execute(f"ALTER TABLE exports ADD COLUMN {column} TEXT")
+        if "authoritative_email" not in {row["name"] for row in c.execute("PRAGMA table_info(sessions)")}:
+            c.execute("ALTER TABLE sessions ADD COLUMN authoritative_email INTEGER NOT NULL DEFAULT 0")
         if "title_key" not in columns:
             c.execute("ALTER TABLE exports ADD COLUMN title_key TEXT")
         unindexed_titles = c.execute("SELECT id,title FROM exports WHERE title_key IS NULL").fetchall()
@@ -188,9 +204,51 @@ def get_export(db_path: str, export_id: int) -> dict | None:
         return dict(row) if row else None
 
 
+LIBRARY_ACTIVE = f"{AVAILABLE} AND is_active=1 AND drive_file_id IS NOT NULL"
+
+
+def library_file(db_path: str, presentation_id: int) -> sqlite3.Row | None:
+    with connect(db_path) as c:
+        return c.execute(
+            f"SELECT title,drive_file_id FROM exports WHERE presentation_id=? AND {LIBRARY_ACTIVE}",
+            (presentation_id,),
+        ).fetchone()
+
+
+def list_library(db_path: str, q: str, tag: str, limit: int, offset: int, subject: str, admin: bool) -> dict:
+    where = f" FROM exports WHERE {LIBRARY_ACTIVE}"
+    params = []
+    if q.strip():
+        where += " AND (instr(fold(title), ?) OR instr(fold(description), ?))"
+        params.extend([q.strip().casefold()] * 2)
+    if tag.strip():
+        where += " AND has_tag(tags, ?)"
+        params.append(tag.strip().casefold())
+    with connect(db_path) as c:
+        c.create_function("fold", 1, lambda value: (value or "").casefold())
+        c.create_function("has_tag", 2, lambda value, key: any(
+            entry.strip().casefold() == key for entry in (value or "").split(",")
+        ))
+        c.execute("BEGIN")
+        total = c.execute("SELECT COUNT(*)" + where, params).fetchone()[0]
+        rows = c.execute(
+            "SELECT presentation_id,id AS version_id,version_number,title,description,tags,size_bytes,created_at,"
+            "(? OR EXISTS(SELECT 1 FROM exports AS root WHERE root.id=exports.presentation_id AND root.owner_subject=?))"
+            " AS can_delete" + where + " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
+            (admin, subject, *params, limit, offset)
+        )
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["tags"] = [t.strip() for t in (item["tags"] or "").split(",") if t.strip()]
+            items.append(item)
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
 def create_pending(
     db_path: str, *, title, description, tags, filename, sha256, content_fingerprint, size,
     presentation_id=None, normalized_fingerprint=None,
+    owner_subject=None,
 ) -> int:
     with connect(db_path) as c:
         c.execute("BEGIN IMMEDIATE")
@@ -201,9 +259,9 @@ def create_pending(
         if presentation_id is None:
             cur = c.execute(
                 "INSERT INTO exports(title,title_key,description,tags,filename,sha256,content_fingerprint,"
-                "normalized_fingerprint,fingerprint_version,size_bytes,status,presentation_id,version_number,is_active)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?, 'pending',NULL,1,0)",
-                fields,
+                "normalized_fingerprint,fingerprint_version,size_bytes,status,presentation_id,version_number,is_active,"
+                "owner_subject) VALUES (?,?,?,?,?,?,?,?,?,?, 'pending',NULL,1,0,?)",
+                (*fields, owner_subject),
             )
             rec_id = cur.lastrowid
             c.execute("UPDATE exports SET presentation_id=? WHERE id=?", (rec_id, rec_id))
@@ -273,6 +331,36 @@ def activate_version(db_path: str, presentation_id: int, version_id: int) -> boo
         return True
 
 
+def files_to_trash(db_path: str, presentation_id: int) -> list[str]:
+    with connect(db_path) as c:
+        rows = c.execute(
+            "SELECT drive_file_id FROM exports WHERE presentation_id=? AND drive_file_id IS NOT NULL "
+            "AND deleted_at IS NULL ORDER BY is_active, version_number",
+            (presentation_id,),
+        )
+        return list(dict.fromkeys(row["drive_file_id"] for row in rows))
+
+
+def has_shared_files(db_path: str, presentation_id: int) -> bool:
+    with connect(db_path) as c:
+        return c.execute(
+            "SELECT 1 FROM exports AS other WHERE other.presentation_id<>? "
+            "AND other.drive_unavailable_at IS NULL AND other.status='success' AND other.drive_file_id IN "
+            "(SELECT drive_file_id FROM exports WHERE presentation_id=?) LIMIT 1",
+            (presentation_id, presentation_id),
+        ).fetchone() is not None
+
+
+def record_deletion(db_path: str, presentation_id: int, subject: str) -> None:
+    with connect(db_path) as c:
+        c.execute(
+            "UPDATE exports SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),deleted_by=?,"
+            " drive_unavailable_at=COALESCE(drive_unavailable_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')),"
+            " is_active=0 WHERE presentation_id=? AND deleted_at IS NULL",
+            (subject, presentation_id),
+        )
+
+
 def list_exports(
     db_path: str, limit: int = 100, offset: int = 0, status: str | None = None, available_only: bool = False,
 ) -> dict:
@@ -287,7 +375,7 @@ def list_exports(
             "SELECT id,title,description,tags,filename,sha256,size_bytes,status,"
             "presentation_id,version_number,is_active,retry_count,"
             "CASE WHEN drive_unavailable_at IS NULL THEN drive_url END AS drive_url,"
-            "drive_unavailable_at,error,created_at "
+            "drive_unavailable_at,deleted_at,error,created_at "
             "FROM exports" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
@@ -325,6 +413,9 @@ def import_success(
 ) -> bool:
     with connect(db_path) as c:
         c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM exports WHERE drive_file_id=? AND deleted_at IS NOT NULL LIMIT 1",
+                     (drive_file_id,)).fetchone():
+            return False
         existing = c.execute(
             "SELECT id,drive_file_id,drive_url,normalized_fingerprint,fingerprint_version "
             f"FROM exports WHERE {AVAILABLE} "

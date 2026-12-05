@@ -3,6 +3,7 @@ secrets/
 *.db
 *.sqlite3
 .venv/
+stub-files/
 __pycache__/
 .pytest_cache/
 *.pyc

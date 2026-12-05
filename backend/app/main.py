@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import hmac
 import logging
 import sqlite3
 import zipfile
@@ -12,15 +11,15 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Callable, Literal
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from . import db
+from . import auth, db
 from .config import Settings, get_settings
 from .dedup import FINGERPRINT_VERSION, ContentTooLargeError, KeyedLock, content_fingerprints
-from .drive import Drive, DriveClient, DriveError, DriveNameConflict, StubDrive, file_link
+from .drive import Drive, DriveClient, DriveError, DriveFileMissing, DriveNameConflict, StubDrive, file_link
 from .naming import drive_filename, title_from_filename, title_key, version_title
 
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -34,8 +33,8 @@ _version_lock = KeyedLock()
 TITLE_CONFLICT_MESSAGE = "Презентация с таким названием уже есть. Укажите другое название."
 logger = logging.getLogger("uvicorn.error").getChild("drive_sync")
 ADMIN_RESPONSES = {
-    401: {"description": "Отсутствует или неверен X-Admin-Token"},
-    503: {"description": "Административный API отключён: ADMIN_TOKEN не настроен"},
+    401: {"description": "Требуется авторизация"},
+    403: {"description": "Недостаточно прав"},
 }
 
 
@@ -130,12 +129,32 @@ class HistoryItemResponse(BaseModel):
     retry_count: int
     drive_url: str | None
     drive_unavailable_at: str | None
+    deleted_at: str | None
     error: str | None
     created_at: str
 
 
 class HistoryResponse(BaseModel):
     items: list[HistoryItemResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class LibraryItem(BaseModel):
+    presentation_id: int
+    version_id: int
+    version_number: int
+    title: str
+    description: str | None
+    tags: list[str]
+    size_bytes: int | None
+    created_at: str
+    can_delete: bool
+
+
+class LibraryResponse(BaseModel):
+    items: list[LibraryItem]
     total: int
     limit: int
     offset: int
@@ -153,11 +172,12 @@ class DriveSyncResponse(BaseModel):
 @lru_cache
 def get_drive() -> Drive:
     s = get_settings()
-    return StubDrive() if s.drive_stub else DriveClient.from_settings(s)
+    return StubDrive(Path(s.db_path).parent / "stub-files") if s.drive_stub else DriveClient.from_settings(s)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logging.getLogger("uvicorn.access").addFilter(auth.redact_login_query)
     settings = get_settings()
     db.init_db(settings.db_path)
     monitor = None
@@ -176,10 +196,11 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Slidoteka Export API", version="0.1.0", lifespan=lifespan)
+app.include_router(auth.router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_settings().origins,  # конкретные origin, без "*"
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -192,13 +213,6 @@ def _is_valid_pptx(path: Path) -> bool:
             return "ppt/presentation.xml" in z.namelist()
     except zipfile.BadZipFile:
         return False
-
-
-def _require_admin(token: str | None, s: Settings) -> None:
-    if not s.admin_token:
-        raise HTTPException(503, "Административный API отключён: задайте ADMIN_TOKEN")
-    if not token or not hmac.compare_digest(token.encode("utf-8"), s.admin_token.encode("utf-8")):
-        raise HTTPException(401, "Нужен заголовок X-Admin-Token")
 
 
 def _normalize_tags(tags: str) -> str:
@@ -263,11 +277,11 @@ async def _find_available_export(
     s: Settings, drive: Drive, find: Callable[[], sqlite3.Row | None],
 ) -> sqlite3.Row | None:
     while record := find():
-        if s.drive_stub:
-            return record
         file_id = record["drive_file_id"]
+        if isinstance(drive, StubDrive) and file_id and not file_id.startswith("stub-"):
+            return record  # A local stub cannot check an existing Google Drive record.
         try:
-            if file_id and not file_id.startswith("stub-") and await drive.file_available(file_id):
+            if file_id and (s.drive_stub or not file_id.startswith("stub-")) and await drive.file_available(file_id):
                 return record
         except DriveError as e:
             raise HTTPException(502, "Не удалось проверить существующий файл в Google Drive") from e
@@ -290,6 +304,7 @@ async def _store_prepared(
     presentation_id: int | None = None,
     retry_export_id: int | None = None,
     retry_original_sha256: str | None = None,
+    owner_subject: str | None = None,
 ) -> dict:
     key = title_key(title)
     async with _fingerprint_lock.hold(prepared.fingerprint), _title_lock.hold(key):
@@ -318,6 +333,7 @@ async def _store_prepared(
                 normalized_fingerprint=prepared.fingerprint,
                 size=prepared.size,
                 presentation_id=presentation_id,
+                owner_subject=owner_subject,
             )
         else:
             if retry_original_sha256 is None:
@@ -384,17 +400,95 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/api/library", response_model=LibraryResponse)
+def list_library(
+    q: str = Query("", max_length=255), tag: str = Query("", max_length=500),
+    limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
+    s: Settings = Depends(get_settings),
+    user: auth.User = Depends(auth.require_user),
+):
+    return db.list_library(s.db_path, q, tag, limit, offset, user.sub, user.role == "admin")
+
+
+@app.delete("/api/library/{presentation_id}", status_code=204)
+async def delete_presentation(
+    presentation_id: int,
+    user: auth.User = Depends(auth.require_user),
+    s: Settings = Depends(get_settings),
+    drive: Drive = Depends(get_drive),
+):
+    async with _version_lock.hold(str(presentation_id)):
+        root = db.get_export(s.db_path, presentation_id)
+        if not root or root["presentation_id"] != presentation_id:
+            raise HTTPException(404, "Презентация не найдена")
+        if user.role != "admin" and root["owner_subject"] != user.sub:
+            raise HTTPException(403, "Можно удалять только свои презентации")
+        if root["deleted_at"]:
+            return Response(status_code=204)
+        if user.role != "admin" and db.has_shared_files(s.db_path, presentation_id):
+            raise HTTPException(409, "Файл связан с другой презентацией. Обратитесь к администратору")
+        files = db.files_to_trash(s.db_path, presentation_id)
+        if not files:
+            raise HTTPException(404, "У презентации нет загруженных файлов")
+        try:
+            for file_id in files[:-1]:
+                await drive.trash(file_id)
+                db.mark_drive_unavailable(s.db_path, file_id)
+            await drive.trash(files[-1])
+        except DriveError as exc:
+            raise HTTPException(502, "Не удалось удалить все версии. Повторите удаление") from exc
+        db.record_deletion(s.db_path, presentation_id, user.sub)
+        return Response(status_code=204)
+
+
+class DownloadedPresentation(FileResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            Path(self.path).unlink(missing_ok=True)
+
+
+@app.get("/api/library/{presentation_id}/file", dependencies=[Depends(auth.require_user)],
+         response_class=FileResponse, responses={200: {"content": {PPTX_MIME: {}}}})
+async def library_file(presentation_id: int, s: Settings = Depends(get_settings), drive: Drive = Depends(get_drive)):
+    record = db.library_file(s.db_path, presentation_id)
+    if not record:
+        raise HTTPException(404, "В библиотеке нет доступной версии презентации")
+    file_id = record["drive_file_id"]
+    if isinstance(drive, StubDrive) and not file_id.startswith("stub-"):
+        raise HTTPException(503, "Для открытия этого файла нужно подключение к Google Drive")
+    path = None
+    try:
+        if not await drive.file_available(file_id):
+            raise DriveFileMissing("Файл недоступен")
+        with NamedTemporaryFile(delete=False, suffix=".pptx") as tmp:
+            path = Path(tmp.name)
+        await drive.download(file_id, path, s.max_bytes)
+        response = DownloadedPresentation(path, filename=drive_filename(record["title"]),
+                                          media_type=PPTX_MIME, headers={"Cache-Control": "private, no-store"})
+        path = None  # Response owns the temporary file until transmission finishes.
+        return response
+    except DriveFileMissing as exc:
+        db.mark_drive_unavailable(s.db_path, file_id)
+        raise HTTPException(404, "Файл удалён или недоступен. Обновите библиотеку") from exc
+    except DriveError as exc:
+        raise HTTPException(502, "Не удалось получить презентацию из Google Drive") from exc
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+
 @app.get("/api/exports", response_model=HistoryResponse, responses=ADMIN_RESPONSES)
 def list_exports(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     status: Literal["pending", "success", "failed"] | None = None,
     available_only: bool = False,
-    x_admin_token: str | None = Header(default=None),
+    _admin: None = Depends(auth.require_admin),
     s: Settings = Depends(get_settings),
 ):
     """Журнал загрузок для страницы администратора."""
-    _require_admin(x_admin_token, s)
     return db.list_exports(s.db_path, limit, offset, status, available_only)
 
 
@@ -408,11 +502,10 @@ def list_exports(
     },
 )
 async def sync_drive(
-    x_admin_token: str | None = Header(default=None),
+    _admin: None = Depends(auth.require_admin),
     s: Settings = Depends(get_settings),
     drive: Drive = Depends(get_drive),
 ):
-    _require_admin(x_admin_token, s)
     if s.drive_stub or not s.google_drive_folder_id:
         raise HTTPException(503, "Для синхронизации задайте Google Drive и GOOGLE_DRIVE_FOLDER_ID")
     try:
@@ -540,6 +633,7 @@ async def _sync_drive(s: Settings, drive: Drive) -> DriveSyncResponse:
 )
 async def create_export(
     request: Request,
+    user: auth.User | None = Depends(auth.require_upload),
     title: str = Form(..., min_length=1, max_length=255),
     description: str = Form("", max_length=2000),
     tags: str = Form("", max_length=500),
@@ -563,6 +657,7 @@ async def create_export(
             tags=_normalize_tags(tags),
             s=s,
             drive=drive,
+            owner_subject=user.sub if user else None,
         )
     finally:
         prepared.path.unlink(missing_ok=True)
@@ -583,6 +678,7 @@ async def create_export(
 )
 async def create_exports_batch(
     request: Request,
+    user: auth.User | None = Depends(auth.require_upload),
     files: list[UploadFile] = File(default=[]),
     description: str = Form("", max_length=2000),
     tags: str = Form("", max_length=500),
@@ -636,6 +732,7 @@ async def create_exports_batch(
                     tags=tags_value,
                     s=s,
                     drive=drive,
+                    owner_subject=user.sub if user else None,
                 )
                 results.append({"index": index, "filename": prepared.filename, **result})
             except HTTPException as e:
@@ -678,17 +775,18 @@ async def create_exports_batch(
 )
 def get_versions(
     export_id: int,
-    x_admin_token: str | None = Header(default=None),
+    reader: auth.User | None = Depends(auth.require_history_reader),
     s: Settings = Depends(get_settings),
 ):
-    _require_admin(x_admin_token, s)
     record = db.get_export(s.db_path, export_id)
     if record is None:
         raise HTTPException(404, "Презентация не найдена")
-    return {
-        "presentation_id": record["presentation_id"],
-        "versions": db.list_versions(s.db_path, record["presentation_id"]),
-    }
+    versions = db.list_versions(s.db_path, record["presentation_id"])
+    if reader and reader.role == "member":
+        versions = [v for v in versions if v["status"] == "success"]
+        if not versions:
+            raise HTTPException(404, "Презентация не найдена")
+    return {"presentation_id": record["presentation_id"], "versions": versions}
 
 
 @app.post(
@@ -708,16 +806,17 @@ async def create_version(
     export_id: int,
     file: UploadFile = File(...),
     title: str | None = Form(default=None, min_length=1, max_length=255),
-    x_admin_token: str | None = Header(default=None),
+    _admin: None = Depends(auth.require_admin),
     s: Settings = Depends(get_settings),
     drive: Drive = Depends(get_drive),
 ):
-    _require_admin(x_admin_token, s)
     record = db.get_export(s.db_path, export_id)
     if record is None:
         raise HTTPException(404, "Презентация не найдена")
     presentation_id = record["presentation_id"]
     async with _version_lock.hold(str(presentation_id)):
+        if db.get_export(s.db_path, presentation_id)["deleted_at"]:
+            raise HTTPException(404, "Презентация удалена")
         versions = db.list_versions(s.db_path, presentation_id)
         successful = [version for version in versions if version["status"] == "success"]
         if not successful:
@@ -748,20 +847,21 @@ async def create_version(
         409: {"description": "Версия не была успешно загружена"},
     },
 )
-def activate_version(
+async def activate_version(
     export_id: int,
     version_id: int,
-    x_admin_token: str | None = Header(default=None),
+    _admin: None = Depends(auth.require_admin),
     s: Settings = Depends(get_settings),
 ):
-    _require_admin(x_admin_token, s)
     record = db.get_export(s.db_path, export_id)
     target = db.get_export(s.db_path, version_id)
     if record is None or target is None or target["presentation_id"] != record["presentation_id"]:
         raise HTTPException(404, "Версия не найдена")
-    if target["status"] != "success":
-        raise HTTPException(409, "Активировать можно только успешно загруженную версию")
-    db.activate_version(s.db_path, record["presentation_id"], version_id)
+    async with _version_lock.hold(str(record["presentation_id"])):
+        if target["status"] != "success":
+            raise HTTPException(409, "Активировать можно только успешно загруженную версию")
+        if not db.activate_version(s.db_path, record["presentation_id"], version_id):
+            raise HTTPException(409, "Файл версии недоступен")
     return {
         "presentation_id": record["presentation_id"],
         "active_version_id": version_id,
@@ -785,11 +885,10 @@ def activate_version(
 async def retry_export(
     export_id: int,
     file: UploadFile = File(...),
-    x_admin_token: str | None = Header(default=None),
+    _admin: None = Depends(auth.require_admin),
     s: Settings = Depends(get_settings),
     drive: Drive = Depends(get_drive),
 ):
-    _require_admin(x_admin_token, s)
     record = db.get_export(s.db_path, export_id)
     if record is None:
         raise HTTPException(404, "Запись загрузки не найдена")
@@ -805,15 +904,18 @@ async def retry_export(
         )
         if not same_content:
             raise HTTPException(409, "Для повтора нужен файл с тем же содержимым")
-        return await _store_prepared(
-            prepared,
-            title=record["title"],
-            description=record["description"] or "",
-            tags=record["tags"] or "",
-            s=s,
-            drive=drive,
-            retry_export_id=export_id,
-            retry_original_sha256=record["sha256"],
-        )
+        async with _version_lock.hold(str(record["presentation_id"])):
+            if db.get_export(s.db_path, export_id)["deleted_at"]:
+                raise HTTPException(404, "Презентация удалена")
+            return await _store_prepared(
+                prepared,
+                title=record["title"],
+                description=record["description"] or "",
+                tags=record["tags"] or "",
+                s=s,
+                drive=drive,
+                retry_export_id=export_id,
+                retry_original_sha256=record["sha256"],
+            )
     finally:
         prepared.path.unlink(missing_ok=True)

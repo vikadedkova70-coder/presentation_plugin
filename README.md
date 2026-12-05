@@ -41,7 +41,7 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 # зависимости
 pip install -r requirements-dev.txt
 
-# конфигурация — по умолчанию DRIVE_STUB=true, Google НЕ нужен
+# DRIVE_STUB=true включает локальное хранилище. Для входа задайте AUTH_* по docs/deploy.md.
 cp .env.example .env
 
 # запуск
@@ -135,7 +135,9 @@ npm run build
 |---|---|---|
 | GET | `/health` | `{"status":"ok"}` |
 | POST | `/api/exports` | multipart: `title`* (1–255), `description` (до 2000), `tags` (через запятую, ≤20), `file`* (.pptx, ≤100 МБ) |
-| GET | `/api/exports?limit=100` | журнал; заголовок `X-Admin-Token`, если задан `ADMIN_TOKEN` |
+| GET | `/api/exports?limit=100` | журнал для роли `admin` |
+| GET | `/api/library` | библиотека для участников и администраторов |
+| GET | `/api/library/{presentation_id}/file` | скачать активную версию через сессию пользователя |
 
 Успех — 201: `{"id","title","status","sha256","drive_file_id","drive_url"}`
 
@@ -152,7 +154,7 @@ npm run build
 
 ```bash
 git clone <repo> /opt/slidoteka && cd /opt/slidoteka/backend
-cp .env.example .env && nano .env   # DOMAIN, CORS_ORIGINS=https://<DOMAIN>, ADMIN_TOKEN, DRIVE_STUB...
+cp .env.example .env && nano .env   # DOMAIN, CORS_ORIGINS, AUTH_*, DRIVE_STUB...
 docker compose up -d --build
 curl https://<DOMAIN>/health
 ```

@@ -10,6 +10,7 @@ os.environ["MAX_UPLOAD_MB"] = "1"
 os.environ["MAX_UNCOMPRESSED_MB"] = "5"
 os.environ["DRIVE_STUB"] = "true"
 os.environ["ADMIN_TOKEN"] = "test-admin"
+os.environ["AUTH_MODE"] = "legacy"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,6 +32,8 @@ class FakeDrive:
         self.presentation_bytes = {}
         self.unavailable_files = set()
         self.fail_availability_check = False
+        self.fail_trash = set()
+        self.trashed = []
 
     async def upload(self, path, name, description, mime, app_properties=None, legacy_retry_sha256=None):
         assert path.exists()
@@ -63,6 +66,13 @@ class FakeDrive:
             raise DriveError("file exceeds configured limit")
         path.write_bytes(content)
         return len(content)
+
+    async def trash(self, file_id):
+        if file_id in self.fail_trash:
+            raise DriveError("trash failed")
+        self.unavailable_files.add(file_id)
+        if file_id not in self.trashed:
+            self.trashed.append(file_id)
 
     async def list_folders(self):
         return [{"id": "folder-1", "name": "Presentations"}]

@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -19,6 +20,13 @@ class Settings(BaseSettings):
     db_path: str = "slidoteka.db"
     cors_origins: str = "https://localhost:3000"
     admin_token: str | None = None
+    auth_mode: Literal["google", "legacy"] = "google"
+    auth_google_client_id: str = ""
+    auth_google_client_secret: str = ""
+    auth_redirect_uri: str = ""
+    auth_member_emails: str = ""
+    auth_admin_emails: str = ""
+    auth_open_registration: bool = False
 
     @property
     def max_bytes(self) -> int:

@@ -1,5 +1,8 @@
+import hashlib
 import json
+import shutil
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import AsyncIterator, Protocol
 from urllib.parse import quote
 
@@ -28,6 +31,10 @@ class DriveNameConflict(DriveError):
     """Имя уже занято файлом в целевой папке."""
 
 
+class DriveFileMissing(DriveError):
+    """Drive вернул 404 при получении файла."""
+
+
 def file_link(file_id: str) -> str:
     return f"https://drive.google.com/file/d/{file_id}/view"
 
@@ -39,6 +46,8 @@ class Drive(Protocol):
 
     async def download(self, file_id: str, path: Path, max_bytes: int) -> int: ...
 
+    async def trash(self, file_id: str) -> None: ...
+
     async def upload(
         self, path: Path, name: str, description: str, mime: str,
         app_properties: dict[str, str] | None = None,
@@ -49,8 +58,11 @@ class Drive(Protocol):
 class StubDrive:
     """Заглушка: ничего не отправляет. Нужна, чтобы фронтенд работал до настройки Google."""
 
-    def __init__(self) -> None:
-        self._files: dict[str, dict] = {}
+    def __init__(self, directory: Path) -> None:
+        self._directory = directory
+
+    def _path(self, file_id: str) -> Path:
+        return self._directory / hashlib.sha256(file_id.encode()).hexdigest()
 
     async def upload(
         self, path: Path, name: str, description: str, mime: str,
@@ -58,22 +70,49 @@ class StubDrive:
         legacy_retry_sha256: str | None = None,
     ) -> dict:
         export_id = (app_properties or {}).get("backend_export_id")
-        if export_id and export_id in self._files:
-            return self._files[export_id]
         fake_id = f"stub-{export_id}" if export_id else f"stub-{path.stem}"
-        info = {"id": fake_id, "name": name, "webViewLink": f"https://example.com/stub/{fake_id}"}
-        if export_id:
-            self._files[export_id] = info
-        return info
+        destination = self._path(fake_id)
+        if not destination.exists():
+            tmp = None
+            try:
+                self._directory.mkdir(exist_ok=True, parents=True)
+                with NamedTemporaryFile(dir=self._directory, delete=False) as handle:
+                    tmp = Path(handle.name)
+                await anyio.to_thread.run_sync(shutil.copyfile, path, tmp)
+                tmp.replace(destination)
+            except OSError as exc:
+                raise DriveError("Не удалось записать тестовый файл") from exc
+            finally:
+                if tmp:
+                    tmp.unlink(missing_ok=True)
+        return {"id": fake_id, "name": name, "webViewLink": f"https://example.com/stub/{fake_id}"}
 
     async def list_presentations(self) -> list[dict]:
         return []
 
     async def file_available(self, file_id: str) -> bool:
-        return any(item["id"] == file_id for item in self._files.values())
+        return self._path(file_id).is_file()
 
     async def download(self, file_id: str, path: Path, max_bytes: int) -> int:
-        raise DriveError("Google Drive is disabled")
+        source = self._path(file_id)
+        try:
+            size = source.stat().st_size
+            if size > max_bytes:
+                raise DriveError("Файл превышает лимит")
+            await anyio.to_thread.run_sync(shutil.copyfile, source, path)
+            return size
+        except FileNotFoundError as exc:
+            raise DriveFileMissing("Файл заглушки недоступен") from exc
+        except OSError as exc:
+            raise DriveError("Не удалось прочитать тестовый файл") from exc
+
+    async def trash(self, file_id: str) -> None:
+        if not file_id.startswith("stub-"):
+            raise DriveError("Для удаления файла нужно подключение к Google Drive")
+        try:
+            await anyio.to_thread.run_sync(lambda: self._path(file_id).unlink(missing_ok=True))
+        except OSError as exc:
+            raise DriveError("Не удалось удалить тестовый файл") from exc
 
 
 async def _iter_file(path: Path, chunk: int = 1024 * 1024) -> AsyncIterator[bytes]:
@@ -113,7 +152,7 @@ class DriveClient:
             )
         else:
             raise DriveError("Не заданы данные доступа к Google (OAuth или сервисный аккаунт)")
-        return cls(creds, s.google_drive_folder_id, s.google_make_public)
+        return cls(creds, s.google_drive_folder_id, s.auth_mode == "legacy" and s.google_make_public)
 
     def _token_sync(self) -> str:
         if not self._creds.valid:
@@ -245,6 +284,8 @@ class DriveClient:
                     params={"alt": "media", "supportsAllDrives": "true"},
                     headers=auth,
                 ) as response:
+                    if response.status_code == 404:
+                        raise DriveFileMissing("Файл не найден в Google Drive")
                     response.raise_for_status()
                     content_length = response.headers.get("content-length")
                     if content_length and int(content_length) > max_bytes:
@@ -259,9 +300,24 @@ class DriveClient:
         except DriveError:
             raise
         except httpx.HTTPStatusError as e:
-            raise DriveError(f"Drive HTTP {e.response.status_code}: {e.response.text[:300]}") from e
+            raise DriveError(f"Drive download HTTP {e.response.status_code}") from e
         except (httpx.HTTPError, OSError, ValueError) as e:
             raise DriveError(f"Drive download error: {e!r}") from e
+
+    async def trash(self, file_id: str) -> None:
+        auth = await self._headers()
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                response = await client.patch(
+                    f"{API_URL}/{quote(file_id, safe='')}",
+                    params={"supportsAllDrives": "true", "fields": "id,trashed"},
+                    headers=auth,
+                    json={"trashed": True},
+                )
+                if response.status_code != 404:
+                    response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise DriveError("Не удалось переместить файл в корзину Google Drive") from exc
 
     async def _ensure_public(self, auth: dict[str, str], file_id: str) -> None:
         timeout = httpx.Timeout(30.0, connect=10.0)
