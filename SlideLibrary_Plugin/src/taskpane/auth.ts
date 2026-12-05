@@ -1,7 +1,7 @@
-import { authEvents, getAuthMode, getProfile, logout } from "../api/auth_api";
+import { authEvents, getAuthMode, getProfile, logout, type UserProfile } from "../api/auth_api";
 import { signInWithGoogle } from "../office/google_login";
 
-export async function initializeAuth(main: HTMLElement, onAccess: (available: boolean) => void): Promise<void> {
+export async function initializeAuth(main: HTMLElement, onAccess: (role: UserProfile["role"] | null) => void): Promise<void> {
   const panel = document.createElement("section");
   const status = document.createElement("p");
   status.setAttribute("role", "status");
@@ -15,7 +15,7 @@ export async function initializeAuth(main: HTMLElement, onAccess: (available: bo
   function showLogin(message = "Войдите, чтобы экспортировать презентации."): void {
     signedIn = false;
     main.inert = true;
-    onAccess(false);
+    onAccess(null);
     status.textContent = message;
     action.textContent = "Войти с Google";
   }
@@ -33,7 +33,6 @@ export async function initializeAuth(main: HTMLElement, onAccess: (available: bo
       if (await getAuthMode() === "legacy") {
         panel.remove();
         main.inert = false;
-        onAccess(true);
         return;
       }
       showLogin();
@@ -60,8 +59,9 @@ export async function initializeAuth(main: HTMLElement, onAccess: (available: bo
         status.textContent = sessionUser.email;
         action.textContent = "Выйти";
         main.inert = false;
-        onAccess(true);
+        onAccess(sessionUser.role);
         const profile = await getProfile();
+        if (profile.role !== sessionUser.role) onAccess(profile.role);
         status.textContent = profile.email;
       }
     } catch (error) {

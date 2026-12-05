@@ -1,3 +1,5 @@
+import type { UserProfile } from "../api/auth_api";
+import { createAdminPanel, createVersionHistory } from "./versions";
 import { deletePresentation, LibraryError, listLibrary, type LibraryItem } from "../api/library_api";
 import { openLibraryPresentation } from "../office/open_presentation";
 
@@ -34,9 +36,11 @@ export function initializeLibrary(main: HTMLElement) {
   const previous = button("Назад", () => { offset -= PAGE_SIZE; void refresh(); });
   const next = button("Далее", () => { offset += PAGE_SIZE; void refresh(); });
   const reload = button("Обновить", () => void refresh());
-  panel.append(title, filters, status, list, previous, next, reload);
+  const admin = document.createElement("div");
+  panel.append(title, filters, status, list, previous, next, reload, admin);
   main.append(panel);
 
+  let role: UserProfile["role"] | null = null;
   let offset = 0;
   let query = "";
   let selectedTag = "";
@@ -71,6 +75,7 @@ export function initializeLibrary(main: HTMLElement) {
       });
       row.append(remove);
     }
+    row.append(createVersionHistory(item, role === "admin", refresh));
     return row;
   }
 
@@ -116,13 +121,15 @@ export function initializeLibrary(main: HTMLElement) {
     }
   }
 
-  function setAvailable(available: boolean): void {
+  function setAvailable(nextRole: UserProfile["role"] | null): void {
     accessGeneration++;
-    panel.hidden = !available;
+    role = nextRole;
+    panel.hidden = role === null;
+    admin.replaceChildren(...(role === "admin" ? [createAdminPanel(refresh)] : []));
     request?.abort();
     list.replaceChildren();
     offset = 0;
-    if (available) void refresh();
+    if (role) void refresh();
   }
 
   return { refresh, setAvailable };
