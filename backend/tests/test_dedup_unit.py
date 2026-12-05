@@ -79,6 +79,32 @@ def test_fingerprint_ignores_only_default_show_settings_and_empty_guides(tmp_pat
     assert fingerprint("changed-guides.pptx", nonempty_guides, show) != base
 
 
+def test_fingerprint_ignores_only_cached_automatic_dates_in_masters_and_layouts(tmp_path):
+    p = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+    def fingerprint(name, date, *, fixed="02.12.2026", number="1", date_format="datetimeFigureOut"):
+        path = tmp_path / name
+        shape = f"""<p:sp><p:nvSpPr><p:nvPr><p:ph type="dt"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:fld id="date-field" type="{date_format}"><a:rPr lang="ru-RU"/>
+            <a:t>{date}</a:t></a:fld><a:r><a:t>{fixed}</a:t></a:r></a:p></p:txBody></p:sp>"""
+        with zipfile.ZipFile(path, "w") as archive:
+            for kind, directory in (("sldMaster", "slideMasters"), ("sldLayout", "slideLayouts")):
+                root = kind.replace("sld", "slide")
+                archive.writestr(
+                    f"ppt/{directory}/{root}1.xml",
+                    f'<p:{kind} xmlns:p="{p}" xmlns:a="{a}">{shape}</p:{kind}>',
+                )
+            archive.writestr("ppt/slides/slide1.xml", f"<s>{number}</s>")
+        return content_fingerprint(path, 10**9)
+
+    original = fingerprint("first.pptx", "02.12.2026")
+    assert fingerprint("later.pptx", "05.12.2026") == original
+    assert fingerprint("edited-text.pptx", "05.12.2026", fixed="05.12.2026") != original
+    assert fingerprint("edited-number.pptx", "05.12.2026", number="2") != original
+    assert fingerprint("edited-format.pptx", "05.12.2026", date_format="datetime2") != original
+
+
 def test_keyed_lock_serializes_and_cleans_up():
     lock = KeyedLock()
     order = []
