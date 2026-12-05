@@ -1,7 +1,7 @@
 import { authEvents, getAuthMode, getProfile, logout } from "../api/auth_api";
 import { signInWithGoogle } from "../office/google_login";
 
-export async function initializeAuth(main: HTMLElement): Promise<void> {
+export async function initializeAuth(main: HTMLElement, onAccess: (available: boolean) => void): Promise<void> {
   const panel = document.createElement("section");
   const status = document.createElement("p");
   status.setAttribute("role", "status");
@@ -15,6 +15,7 @@ export async function initializeAuth(main: HTMLElement): Promise<void> {
   function showLogin(message = "Войдите, чтобы экспортировать презентации."): void {
     signedIn = false;
     main.inert = true;
+    onAccess(false);
     status.textContent = message;
     action.textContent = "Войти с Google";
   }
@@ -32,6 +33,7 @@ export async function initializeAuth(main: HTMLElement): Promise<void> {
       if (await getAuthMode() === "legacy") {
         panel.remove();
         main.inert = false;
+        onAccess(true);
         return;
       }
       showLogin();
@@ -58,6 +60,7 @@ export async function initializeAuth(main: HTMLElement): Promise<void> {
         status.textContent = sessionUser.email;
         action.textContent = "Выйти";
         main.inert = false;
+        onAccess(true);
         const profile = await getProfile();
         status.textContent = profile.email;
       }
