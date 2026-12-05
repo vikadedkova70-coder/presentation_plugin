@@ -23,7 +23,7 @@ from .db import connect
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 bearer = HTTPBearer(auto_error=False)
-SESSION_TTL = 8 * 60 * 60
+SESSION_IDLE_TTL = 3 * 24 * 60 * 60
 LOGIN_TTL = 10 * 60
 PRIVATE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
@@ -57,7 +57,7 @@ class User(BaseModel):
 class SessionResponse(BaseModel):
     access_token: str
     token_type: Literal["Bearer"] = "Bearer"
-    expires_in: int = SESSION_TTL
+    expires_in: int = SESSION_IDLE_TTL
     user: User
 
 
@@ -184,7 +184,7 @@ async def exchange(body: ExchangeRequest, response: Response, s: Settings = Depe
     token = secrets.token_urlsafe(32)
     with connect(s.db_path) as c:
         c.execute("INSERT INTO sessions(token_hash,subject,email,expires_at,authoritative_email) VALUES (?,?,?,?,?)",
-                  (_digest(token), user.sub, email, int(time.time()) + SESSION_TTL, authoritative))
+                  (_digest(token), user.sub, email, int(time.time()) + SESSION_IDLE_TTL, authoritative))
     response.headers.update(PRIVATE)
     return SessionResponse(access_token=token, user=user)
 
@@ -192,12 +192,25 @@ async def exchange(body: ExchangeRequest, response: Response, s: Settings = Depe
 def require_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
                  s: Settings = Depends(get_settings)) -> User:
     if s.auth_mode == "google" and credentials:
+        token_hash = _digest(credentials.credentials)
+        now = int(time.time())
+        expires_at = now + SESSION_IDLE_TTL
         with connect(s.db_path) as c:
-            row = c.execute("SELECT subject,email,authoritative_email FROM sessions WHERE token_hash=? AND expires_at>?",
-                            (_digest(credentials.credentials), int(time.time()))).fetchone()
-        if row:
-            return User(sub=row["subject"], email=row["email"],
-                        role=_role(row["email"], s, bool(row["authoritative_email"])))
+            row = c.execute(
+                "SELECT subject,email,authoritative_email,expires_at FROM sessions "
+                "WHERE token_hash=? AND expires_at>?", (token_hash, now),
+            ).fetchone()
+            if row:
+                user = User(sub=row["subject"], email=row["email"],
+                            role=_role(row["email"], s, bool(row["authoritative_email"])))
+                if row["expires_at"] >= expires_at:
+                    return user
+                updated = c.execute(
+                    "UPDATE sessions SET expires_at=MAX(expires_at,?) WHERE token_hash=? AND expires_at>?",
+                    (expires_at, token_hash, now),
+                )
+                if updated.rowcount:
+                    return user
     raise HTTPException(401, "Войдите через Google", headers={"WWW-Authenticate": "Bearer"})
 
 

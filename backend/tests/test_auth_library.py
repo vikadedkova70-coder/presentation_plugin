@@ -130,6 +130,18 @@ def test_login_query_is_redacted_in_access_log():
     assert "/api/auth/google/callback HTTP" in record.getMessage() and "secret" not in record.getMessage()
 
 
+def test_session_expires_after_three_days_since_last_use(client, settings, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(auth, "time", type("Clock", (), {"time": staticmethod(lambda: now)}))
+    headers = login(client, monkeypatch, "member@gmail.com")
+    now += 2 * 24 * 60 * 60
+    assert client.get("/api/auth/me", headers=headers).status_code == 200
+    now += 3 * 24 * 60 * 60 - 1
+    assert client.get("/api/library", headers=headers).status_code == 200
+    now += 3 * 24 * 60 * 60
+    assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+
 @pytest.mark.parametrize(("google_status", "expected"), [(400, 401), (503, 502), (200, 401)])
 def test_google_exchange_errors_do_not_create_session(client, settings, monkeypatch, google_status, expected):
     body, _ = begin(client)
