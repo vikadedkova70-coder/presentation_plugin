@@ -1,3 +1,4 @@
+import { sessionFetch } from "./auth_api";
 import { CONFIG } from "../types/config";
 import type {
   BatchExportItemResult,
@@ -180,7 +181,7 @@ async function postMultipart(
   signal?.addEventListener("abort", onExternalAbort);
 
   try {
-    const response = await fetch(`${CONFIG.API_BASE_URL}${path}`, {
+    const response = await sessionFetch(path, {
       method: "POST",
       body: formData,
       signal: controller.signal,
