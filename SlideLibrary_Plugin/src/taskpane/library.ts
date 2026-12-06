@@ -6,7 +6,6 @@ import {
   type LibraryItem,
 } from "../api/library_api";
 import { openLibraryPresentation } from "../office/open_presentation";
-import { createAdminPanel } from "./admin";
 import { createVersionHistory } from "./versions";
 import {
   badge,
@@ -83,8 +82,7 @@ function requestDelete(item: LibraryItem): Promise<boolean> {
 }
 
 /**
- * Раздел «Библиотека»: поиск, тег, карточки, история, удаление,
- * администрирование для admin.
+ * Раздел «Библиотека»: поиск, тег, карточки, история, удаление.
  */
 export function initializeLibrary(main: HTMLElement): LibrarySection {
   const panel = el("section", "library-section hidden");
@@ -146,8 +144,7 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
   pager.append(previous, counter, next);
   results.append(listEl, pager);
 
-  const adminHost = el("div", "admin-host");
-  panel.append(searchForm, listStatus.root, results, adminHost);
+  panel.append(searchForm, listStatus.root, results);
   main.append(panel);
 
   let role: UserProfile["role"] | null = null;
@@ -157,7 +154,6 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
   let request: AbortController | undefined;
   let accessGeneration = 0;
   let lastPage: { items: LibraryItem[]; total: number } | null = null;
-  let adminRendered = false;
   let deleting = false;
 
   function applyTagFilter(tag: string): void {
@@ -387,22 +383,10 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
     if (nextRole === null) {
       setState("idle");
       setSearchEnabled(false);
-      adminHost.replaceChildren();
-      adminRendered = false;
       return;
     }
 
     setSearchEnabled(true);
-    if (nextRole === "admin") {
-      if (!adminRendered) {
-        adminHost.replaceChildren(createAdminPanel(refresh));
-        adminRendered = true;
-      }
-    } else {
-      adminHost.replaceChildren();
-      adminRendered = false;
-    }
-
     void refresh();
   }
 

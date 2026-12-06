@@ -1,3 +1,4 @@
+import { createAdminPanel } from "./admin";
 import { initializeLibrary } from "./library";
 import { initializeAuth } from "./auth";
 import { getPresentationBlob, getSavedBaseName } from "../office/presentation";
@@ -21,12 +22,13 @@ import { button, el, formatSize, spinner } from "./ui";
 
 const MAX_BATCH_FILES = 10;
 
-type SectionId = "library" | "export" | "upload";
+type SectionId = "library" | "export" | "upload" | "admin";
 
 const SECTIONS: Array<{ id: SectionId; label: string; icon: string }> = [
   { id: "library", label: "Библиотека", icon: "▦" },
   { id: "export", label: "Экспортировать открытую", icon: "⬆" },
   { id: "upload", label: "Загрузить файлы", icon: "＋" },
+  { id: "admin", label: "Администрирование", icon: "⚙" },
 ];
 
 interface SelectedBatchFile {
@@ -64,7 +66,12 @@ function switchSection(id: SectionId, options: { focus?: boolean } = {}): void {
 }
 
 function shortLabel(id: SectionId): string {
-  return { library: "Библиотека", export: "Экспорт", upload: "Файлы" }[id];
+  return {
+    library: "Библиотека",
+    export: "Экспорт",
+    upload: "Файлы",
+    admin: "Администрирование",
+  }[id];
 }
 
 function setSignedIn(value: boolean): void {
@@ -85,18 +92,24 @@ function startApp(): void {
   const exportPanel = shell.querySelector<HTMLElement>("[data-section='export']");
   const uploadPanel = shell.querySelector<HTMLElement>("[data-section='upload']");
 
-  if (!nav || !authHost || !main || !libraryPanel || !exportPanel || !uploadPanel) return;
+  const adminPanel = shell.querySelector<HTMLElement>("[data-section='admin']");
+
+  if (!nav || !authHost || !main || !libraryPanel || !exportPanel || !uploadPanel || !adminPanel) {
+    return;
+  }
   booted = true;
 
   sectionPanels.set("library", libraryPanel);
   sectionPanels.set("export", exportPanel);
   sectionPanels.set("upload", uploadPanel);
+  sectionPanels.set("admin", adminPanel);
 
   nav.setAttribute("role", "tablist");
   nav.setAttribute("aria-label", "Разделы панели");
   for (const section of SECTIONS) {
     const control = button("", "nav-tab", () => switchSection(section.id));
     control.id = `nav-${section.id}`;
+    control.hidden = section.id === "admin";
     control.setAttribute("role", "tab");
     control.setAttribute("aria-controls", `section-${section.id}`);
     control.setAttribute("aria-label", section.label);
@@ -118,19 +131,34 @@ function startApp(): void {
   });
 
   const library = initializeLibrary(libraryPanel);
+  const adminTab = tabButtons.get("admin")!;
+
+  function setAdminAccess(allowed: boolean): void {
+    adminTab.hidden = !allowed;
+    if (allowed) {
+      if (!adminPanel!.firstChild) adminPanel!.append(createAdminPanel(library.refresh));
+    } else {
+      adminPanel!.replaceChildren();
+      if (activeSection === "admin") switchSection("library");
+    }
+  }
+
   initializeAuth(authHost, {
     onSignedIn(profile) {
       tabButtons.get("library")!.hidden = false;
       setSignedIn(true);
       switchSection("library");
       library.setAvailable(profile.role);
+      setAdminAccess(profile.role === "admin");
     },
     onLegacy() {
+      setAdminAccess(false);
       switchSection("export");
       tabButtons.get("library")!.hidden = true;
       setSignedIn(true);
     },
     onSignedOut() {
+      setAdminAccess(false);
       setSignedIn(false);
       library.setAvailable(null);
     },

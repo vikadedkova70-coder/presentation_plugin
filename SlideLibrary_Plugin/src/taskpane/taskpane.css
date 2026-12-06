@@ -134,6 +134,11 @@ body {
     text-overflow: ellipsis;
 }
 
+#nav-admin .nav-caption {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 .nav-tab:hover:not(:disabled) {
     color: var(--ink);
     background-color: var(--surface-3);
@@ -832,13 +837,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 /* ---------- Администрирование ---------- */
 
-.admin-host:empty { display: none; }
-
-.admin-panel {
-    margin-top: 18px;
-    padding-top: 14px;
-    border-top: 2px solid var(--line);
-}
 
 .section-title {
     margin: 0 0 10px;
