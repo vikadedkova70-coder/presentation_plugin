@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Слайдотека — предпросмотр</title>
+    <link rel="stylesheet" href="taskpane.css" type="text/css" />
+</head>
+<body>
+    <div class="ms-welcome preview-shell">
+        <header class="header">
+            <div class="brand">
+                <span class="brand-mark" aria-hidden="true">С</span>
+                <div class="brand-text">
+                    <h1>Слайдотека</h1>
+                    <p class="subtitle">Корпоративный каталог презентаций</p>
+                </div>
+            </div>
+            <div class="auth-host" data-auth></div>
+            <nav class="mode-tabs" data-nav aria-label="Разделы панели"></nav>
+        </header>
+
+        <main class="main-content" data-main>
+            <section data-section="library" class="section-panel"></section>
+
+            <section data-section="export" class="section-panel" hidden>
+                <form id="export-form" novalidate>
+                    <div class="ms-field">
+                        <label for="title" class="ms-label">Название презентации <span class="required">*</span></label>
+                        <input type="text" id="title" class="ms-input" placeholder="Например: Отчет Q3 по продажам" required />
+                    </div>
+                    <div class="ms-field">
+                        <label for="description" class="ms-label">Описание</label>
+                        <textarea id="description" class="ms-textarea" rows="3" placeholder="Краткое содержание или цели презентации..."></textarea>
+                    </div>
+                    <div class="ms-field">
+                        <label for="tags" class="ms-label">Теги</label>
+                        <input type="text" id="tags" class="ms-input" placeholder="продажи, отчет, q3 (через запятую)" />
+                    </div>
+                    <button type="submit" id="export-btn" class="ms-button-primary">Экспортировать</button>
+                </form>
+                <div id="status" class="status-box hidden">
+                    <p id="status-message"></p>
+                    <a id="result-link" href="#" target="_blank" rel="noopener noreferrer" class="hidden">Открыть в Google Drive ↗</a>
+                </div>
+            </section>
+
+            <section data-section="upload" class="section-panel" hidden>
+                <form id="batch-upload-form" novalidate>
+                    <div class="ms-field">
+                        <div class="batch-picker-header">
+                            <label for="batch-files-input" class="ms-label">Файлы презентаций (.pptx, до 10 шт.)</label>
+                            <button type="button" id="batch-clear-btn" class="ms-button-secondary hidden">Очистить список</button>
+                        </div>
+                        <input type="file" id="batch-files-input" class="ms-file-input" accept=".pptx" multiple />
+                        <p id="batch-summary" class="batch-meta">Файлы не выбраны (0 / 10, 0 МБ из 100 МБ)</p>
+                        <p id="batch-validation-error" class="inline-error hidden" role="alert"></p>
+                        <ul id="batch-file-list" class="batch-file-list hidden" aria-label="Выбранные файлы"></ul>
+                    </div>
+                    <div class="ms-field">
+                        <label for="batch-description" class="ms-label">Описание</label>
+                        <textarea id="batch-description" class="ms-textarea" rows="3" placeholder="Общее описание для всех файлов в пакете..."></textarea>
+                    </div>
+                    <div class="ms-field">
+                        <label for="batch-tags" class="ms-label">Теги</label>
+                        <input type="text" id="batch-tags" class="ms-input" placeholder="маркетинг, шаблоны, 2026 (через запятую)" />
+                    </div>
+                    <button type="submit" id="batch-upload-btn" class="ms-button-primary">Загрузить</button>
+                </form>
+                <div id="batch-global-status" class="status-box hidden" role="status">
+                    <p id="batch-global-message"></p>
+                </div>
+                <div id="batch-results-section" class="batch-results hidden">
+                    <h3 class="batch-results-title">Результаты по файлам</h3>
+                    <ul id="batch-results-list" class="batch-results-list"></ul>
+                </div>
+            </section>
+        </main>
+    </div>
+</body>
+</html>

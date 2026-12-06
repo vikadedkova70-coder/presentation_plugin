@@ -215,8 +215,20 @@ def library_file(db_path: str, presentation_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def list_library(db_path: str, q: str, tag: str, limit: int, offset: int, subject: str, admin: bool) -> dict:
-    where = f" FROM exports WHERE {LIBRARY_ACTIVE}"
+def list_library(
+    db_path: str, q: str, tag: str, limit: int, offset: int, subject: str, admin: bool,
+    *, include_unavailable: bool = False,
+) -> dict:
+    catalog = ""
+    where = f" FROM exports AS entry WHERE {LIBRARY_ACTIVE}"
+    if include_unavailable:
+        catalog = (
+            "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY presentation_id "
+            "ORDER BY (drive_unavailable_at IS NULL) DESC, version_number DESC) AS position "
+            "FROM exports WHERE drive_file_id IS NOT NULL AND deleted_at IS NULL AND "
+            f"(({LIBRARY_ACTIVE}) OR (status='success' AND drive_unavailable_at IS NOT NULL))) "
+        )
+        where = " FROM ranked AS entry WHERE position=1"
     params = []
     if q.strip():
         where += " AND (instr(fold(title), ?) OR instr(fold(description), ?))"
@@ -230,10 +242,11 @@ def list_library(db_path: str, q: str, tag: str, limit: int, offset: int, subjec
             entry.strip().casefold() == key for entry in (value or "").split(",")
         ))
         c.execute("BEGIN")
-        total = c.execute("SELECT COUNT(*)" + where, params).fetchone()[0]
+        total = c.execute(catalog + "SELECT COUNT(*)" + where, params).fetchone()[0]
         rows = c.execute(
-            "SELECT presentation_id,id AS version_id,version_number,title,description,tags,size_bytes,created_at,"
-            "(? OR EXISTS(SELECT 1 FROM exports AS root WHERE root.id=exports.presentation_id AND root.owner_subject=?))"
+            catalog + "SELECT presentation_id,id AS version_id,version_number,title,description,tags,"
+            "size_bytes,created_at,drive_unavailable_at,"
+            "(? OR EXISTS(SELECT 1 FROM exports AS root WHERE root.id=entry.presentation_id AND root.owner_subject=?))"
             " AS can_delete" + where + " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
             (admin, subject, *params, limit, offset)
         )

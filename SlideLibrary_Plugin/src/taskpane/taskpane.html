@@ -1,51 +1,31 @@
 <!DOCTYPE html>
-<html>
+<html lang="ru">
 <head>
     <meta charset="UTF-8" />
     <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Slide Library Plugin</title>
+    <title>Слайдотека</title>
     <script type="text/javascript" src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
     <link rel="stylesheet" href="taskpane.css" type="text/css" />
 </head>
 <body>
-    <div class="ms-welcome">
+    <div class="ms-welcome" data-shell>
         <header class="header">
-            <h2>Слайдотека</h2>
-            <p class="subtitle">Корпоративный каталог презентаций</p>
-
-            <nav class="mode-tabs" role="tablist" aria-label="Режим работы">
-                <button
-                    type="button"
-                    id="tab-single-export"
-                    class="mode-tab active"
-                    role="tab"
-                    aria-selected="true"
-                    aria-controls="panel-single-export"
-                >
-                    Экспортировать открытую
-                </button>
-                <button
-                    type="button"
-                    id="tab-batch-upload"
-                    class="mode-tab"
-                    role="tab"
-                    aria-selected="false"
-                    aria-controls="panel-batch-upload"
-                >
-                    Загрузить файлы
-                </button>
-            </nav>
+            <div class="brand">
+                <span class="brand-mark" aria-hidden="true">С</span>
+                <div class="brand-text">
+                    <h1>Слайдотека</h1>
+                    <p class="subtitle">Корпоративный каталог презентаций</p>
+                </div>
+            </div>
+            <div class="auth-host" data-auth></div>
+            <nav class="mode-tabs" data-nav role="tablist" aria-label="Разделы панели"></nav>
         </header>
 
         <main class="main-content">
-            <!-- Режим 1: Экспорт открытой презентации -->
-            <section
-                id="panel-single-export"
-                class="mode-panel"
-                role="tabpanel"
-                aria-labelledby="tab-single-export"
-            >
+            <section id="section-library" class="section-panel" data-section="library" role="tabpanel" aria-labelledby="nav-library"></section>
+
+            <section id="section-export" class="section-panel" data-section="export" role="tabpanel" aria-labelledby="nav-export" hidden>
                 <form id="export-form" novalidate>
                     <div class="ms-field">
                         <label for="title" class="ms-label">Название презентации <span class="required">*</span></label>
@@ -71,13 +51,7 @@
                 </div>
             </section>
 
-            <!-- Режим 2: Пакетная загрузка файлов -->
-            <section
-                id="panel-batch-upload"
-                class="mode-panel hidden"
-                role="tabpanel"
-                aria-labelledby="tab-batch-upload"
-            >
+            <section id="section-upload" class="section-panel" data-section="upload" role="tabpanel" aria-labelledby="nav-upload" hidden>
                 <form id="batch-upload-form" novalidate>
                     <div class="ms-field">
                         <div class="batch-picker-header">

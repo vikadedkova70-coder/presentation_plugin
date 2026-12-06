@@ -31,13 +31,10 @@ certutil -addstore -f "ROOT" caddy-root.crt
 
 ## Подготовка сервера
 
-**Переход со старой панели.** В новой версии по умолчанию действует `AUTH_MODE=google`.
-Старая панель без кнопки входа получит `401` при загрузке. Если бэкенд выкатывается первым,
-до пуша добавьте в существующий `/opt/slidoteka/backend/.env` строку `AUTH_MODE=legacy`.
-Этот временный режим сохраняет прежний анонимный экспорт и административный `X-Admin-Token`.
-API библиотеки и Google-входа включаются при переключении в `google`.
-Переключайте режим после того, как фронтендер подключит панель к этим маршрутам.
-На существующем VPS редактируйте текущий `.env`, сохраняя настройки Google Drive.
+Для рабочего каталога с входом через Google используйте `AUTH_MODE=google`.
+Действующие настройки хранятся в `/opt/slidoteka/backend/.env`. При обновлении панели
+сохраните настройки Google OAuth и Google Drive из этого файла.
+Режим `AUTH_MODE=legacy` оставляет доступным анонимный экспорт без библиотеки.
 
 Понадобится VPS с Docker Engine и Docker Compose plugin, домен и доступ к DNS. Создайте DNS A-запись
 домена на IP сервера и разрешите входящий трафик на порты TCP 80 и 443. Caddy запросит и обновит
@@ -81,7 +78,8 @@ ADDIN_DIR=./addin-dist-prod
 самостоятельно войти в основную библиотеку как участник. При `false` действуют списки
 `AUTH_ADMIN_EMAILS` и `AUTH_MEMBER_EMAILS`. После изменения настроек примените их командой
 `docker compose up -d api`. Сервер проверяет права для каждого запроса со своей сессией.
-Срок сессии 8 часов. SQLite хранит идентификатор Google, email, срок и SHA-256 случайного токена.
+Сессия истекает через три дня без авторизованных запросов. SQLite хранит идентификатор Google,
+email, срок и SHA-256 случайного токена.
 Перед включением закрытой библиотеки проверьте права на папку Drive и ранее опубликованные файлы.
 Серверной учётной записи Drive нужны права переносить файлы в корзину, в том числе для старых
 импортированных презентаций. [Права на перемещение в корзину Drive](https://developers.google.com/workspace/drive/api/guides/delete#trash)
@@ -100,24 +98,19 @@ ADDIN_DIR=./addin-dist-prod
 
 ## Сборка и запуск
 
-Соберите плагин для домена из PowerShell на компьютере разработчика:
-
-```powershell
-cd SlideLibrary_Plugin
-$env:ADDIN_BASE_URL = "https://slides.example.com"
-npm run build
-```
-
-Скопируйте содержимое `SlideLibrary_Plugin/dist` в `/opt/slidoteka/backend/addin-dist-prod/` на
-сервере (например, через `scp`). Затем в SSH-сессии:
+Пуш в `main` запускает [Deploy to VPS](../.github/workflows/deploy.yml). Workflow собирает панель
+на Linux, синхронизирует `dist` с `/opt/slidoteka/backend/addin-dist-prod/` через `rsync` и обновляет
+контейнер API. Адрес панели для сборки указан в `SlideLibrary_Plugin/webpack.config.js`.
+После успешного запуска workflow проверьте состояние в SSH-сессии:
 
 ```bash
 cd /opt/slidoteka/backend
-mkdir -p addin-dist-prod data
-docker compose up -d --build
+git log -1 --oneline
 docker compose ps
-curl https://slides.example.com/health
-docker compose logs --tail=100 api caddy
+curl -fsS https://slidoteka.duckdns.org/health
+echo
+curl -fsS https://slidoteka.duckdns.org/api/auth/config
+echo
 ```
 
 Compose сохраняет базу SQLite в `backend/data`. Проверьте HTTPS и загрузку в Google Drive до выдачи

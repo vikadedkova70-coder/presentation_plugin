@@ -176,6 +176,7 @@ class LibraryItem(BaseModel):
     size_bytes: int | None
     created_at: str
     can_delete: bool
+    drive_unavailable_at: str | None
 
 
 class LibraryResponse(BaseModel):
@@ -439,10 +440,14 @@ def list_library(
     tag: Annotated[str, Query(max_length=500)] = "",
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    include_unavailable: bool = False,
     s: SettingsDep,
     user: Annotated[auth.User, Depends(auth.require_user)],
 ):
-    return db.list_library(s.db_path, q, tag, limit, offset, user.sub, user.role == "admin")
+    return db.list_library(
+        s.db_path, q, tag, limit, offset, user.sub, user.role == "admin",
+        include_unavailable=include_unavailable,
+    )
 
 
 @app.delete("/api/library/{presentation_id}", status_code=204)

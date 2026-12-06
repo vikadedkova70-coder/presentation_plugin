@@ -25,7 +25,9 @@
     "start": "office-addin-debugging start manifest.xml",
     "stop": "office-addin-debugging stop manifest.xml",
     "validate": "office-addin-manifest validate manifest.xml",
-    "watch": "webpack --mode development --watch"
+    "watch": "webpack --mode development --watch",
+    "build:preview": "webpack --config webpack.preview.config.js",
+    "mock:preview": "webpack serve --config webpack.preview.config.js --port 3010 --open preview.html"
   },
   "dependencies": {
     "core-js": "^3.36.0",

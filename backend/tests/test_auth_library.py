@@ -227,6 +227,38 @@ def test_local_stub_preserves_files_after_restart(client, settings, tmp_path, mo
     assert client.get(f"/api/library/{reply.json()['presentation_id']}/file", headers=member).content == data
 
 
+def test_catalog_marks_missing_file_only_when_no_version_is_available(client, settings, fake_drive, monkeypatch):
+    member = login(client, monkeypatch, "member@gmail.com")
+    admin = login(client, monkeypatch, "admin@gmail.com")
+    first = client.post(
+        "/api/exports", headers=member, data={"title": "Каталог-история", "tags": "Финансы"},
+        files={"file": ("file.pptx", make_pptx("old-version"), PPTX_MIME)},
+    ).json()
+    pid = first["presentation_id"]
+    second = client.post(
+        f"/api/exports/{pid}/versions", headers=admin,
+        files={"file": ("file.pptx", make_pptx("new-version"), PPTX_MIME)},
+    ).json()
+
+    url = "/api/library?include_unavailable=true&tag=финансы&limit=1"
+    for version_id, expected in ((second["id"], False), (first["id"], True)):
+        file_id = db.get_export(settings.db_path, version_id)["drive_file_id"]
+        db.mark_drive_unavailable(settings.db_path, file_id)
+        fake_drive.unavailable_files.add(file_id)
+        catalog = client.get(url, headers=member).json()
+        assert catalog["total"] == 1
+        item = catalog["items"][0]
+        assert item["presentation_id"] == pid and item["can_delete"]
+        assert item["version_id"] == (second["id"] if expected else first["id"])
+        assert bool(item["drive_unavailable_at"]) is expected
+
+    assert client.get("/api/library", headers=member).json()["total"] == 0
+    assert client.get(url + "&offset=1", headers=member).json()["items"] == []
+    assert client.get(f"/api/library/{pid}/file", headers=member).status_code == 404
+    assert client.delete(f"/api/library/{pid}", headers=admin).status_code == 204
+    assert client.get(url, headers=member).json()["total"] == 0
+
+
 def test_open_registration_and_delete_only_owned_presentations(client, settings, fake_drive, monkeypatch):
     settings.auth_open_registration = True
     settings.auth_member_emails = ""
