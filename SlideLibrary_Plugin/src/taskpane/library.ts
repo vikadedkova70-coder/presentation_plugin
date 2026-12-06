@@ -113,12 +113,7 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
     },
     { type: "submit" }
   );
-  const reset = button("Сбросить", "ms-button-tertiary", () => {
-    searchInput.value = "";
-    tagSelect.value = "";
-    offset = 0;
-    void refresh();
-  });
+  const reset = button("Сбросить", "ms-button-tertiary", resetFilters);
   reset.hidden = true;
   searchActions.append(submit, reset);
   searchForm.append(searchInput, tagSelect, searchActions);
@@ -128,12 +123,10 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
     void refresh();
   };
   searchInput.addEventListener("input", () => {
-    reset.hidden = !(searchInput.value || tagSelect.value);
+    reset.hidden = !(searchInput.value || selectedTag);
   });
   tagSelect.addEventListener("change", () => {
-    reset.hidden = !(searchInput.value || tagSelect.value);
-    offset = 0;
-    void refresh();
+    applyTagFilter(tagSelect.value);
   });
 
   const listStatus = statusBox("library-status");
@@ -166,6 +159,17 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
   let adminRendered = false;
   let deleting = false;
 
+  function applyTagFilter(tag: string): void {
+    selectedTag = tag;
+    offset = 0;
+    void refresh();
+  }
+
+  function resetFilters(): void {
+    searchInput.value = "";
+    applyTagFilter("");
+  }
+
   function setState(next: ListState): void {
     panel.dataset.state = next;
   }
@@ -190,7 +194,7 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
       tagSelect.append(option);
     }
     tagSelect.value = selectedTag;
-    reset.hidden = !(searchInput.value || tagSelect.value);
+    reset.hidden = !(searchInput.value || selectedTag);
   }
 
   function renderCard(item: LibraryItem): HTMLLIElement {
@@ -205,13 +209,7 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
 
     if (item.description) card.append(el("p", "card-description", item.description));
     if (item.tags.length > 0) {
-      card.append(
-        tagChips(item.tags, (tag) => {
-          selectedTag = tag;
-          offset = 0;
-          void refresh();
-        })
-      );
+      card.append(tagChips(item.tags, applyTagFilter));
     }
 
     const meta = el("div", "card-meta");
@@ -305,13 +303,7 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
         emptyState(
           "Ничего не нашлось",
           "Измените запрос или сбросьте фильтры.",
-          button("Сбросить фильтры", "ms-button-secondary", () => {
-            searchInput.value = "";
-            tagSelect.value = selectedTag;
-            selectedTag = "";
-            offset = 0;
-            void refresh();
-          })
+          button("Сбросить фильтры", "ms-button-secondary", resetFilters)
         )
       );
       setState("no-results");
