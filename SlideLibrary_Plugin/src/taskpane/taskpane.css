@@ -481,12 +481,20 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .search-input { padding-left: 30px; background-image: none; }
 
-.search-actions {
+.search-actions,
+.export-actions {
     display: flex;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 8px;
 }
 
-.search-actions .ms-button-secondary { flex: 1; }
+.search-actions .ms-button-secondary,
+.export-actions .ms-button-primary { flex: 1 1 auto; }
+
+.export-actions .ms-button-primary { width: auto; }
+
+.search-actions button,
+.export-actions button { min-height: 34px; }
 
 .card-list,
 .journal-list,
@@ -1163,6 +1171,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     .sync-summary { grid-template-columns: repeat(2, 1fr); }
     .nav-tab { font-size: 11px; }
     .card-footer { flex-wrap: wrap; }
+    .export-actions button { flex: 1 1 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

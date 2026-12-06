@@ -115,7 +115,8 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
   );
   const reset = button("Сбросить", "ms-button-tertiary", resetFilters);
   reset.hidden = true;
-  searchActions.append(submit, reset);
+  const reload = button("Обновить библиотеку", "ms-button-secondary", () => void refresh());
+  searchActions.append(submit, reset, reload);
   searchForm.append(searchInput, tagSelect, searchActions);
   searchForm.onsubmit = (event) => {
     event.preventDefault();
@@ -172,6 +173,7 @@ export function initializeLibrary(main: HTMLElement): LibrarySection {
 
   function setState(next: ListState): void {
     panel.dataset.state = next;
+    reload.disabled = next === "loading";
   }
 
   function setSearchEnabled(enabled: boolean): void {

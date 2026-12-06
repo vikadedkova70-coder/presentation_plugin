@@ -164,7 +164,13 @@ if (typeof Office !== "undefined" && typeof Office.onReady === "function") {
 // ---------------------------------------------------------------------------
 
 function initForms(): void {
-  document.getElementById("export-form")?.addEventListener("submit", handleExportSubmit);
+  const exportForm = document.getElementById("export-form");
+  exportForm?.addEventListener("submit", handleExportSubmit);
+  exportForm?.addEventListener("reset", () => {
+    document.getElementById("status-message")?.replaceChildren();
+    document.getElementById("status")?.classList.add("hidden");
+    hideResultLink();
+  });
   document.getElementById("batch-upload-form")?.addEventListener("submit", handleBatchUploadSubmit);
   document
     .getElementById("batch-files-input")
@@ -533,7 +539,9 @@ async function handleExportSubmit(event: Event): Promise<void> {
     return;
   }
 
+  const clearBtn = document.getElementById("export-clear-btn") as HTMLButtonElement | null;
   exportBtn.disabled = true;
+  if (clearBtn) clearBtn.disabled = true;
   setControlBusy(exportBtn, "Экспортируем…");
   try {
     updateStatus("Извлечение презентации из PowerPoint…", "info");
@@ -555,6 +563,7 @@ async function handleExportSubmit(event: Event): Promise<void> {
     }
   } finally {
     exportBtn.disabled = false;
+    if (clearBtn) clearBtn.disabled = false;
     setControlBusy(exportBtn, null);
   }
 }
