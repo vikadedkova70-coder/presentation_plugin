@@ -92,10 +92,25 @@ export function createAdminPanel(refresh: () => Promise<void>): HTMLElement {
     "ms-button-secondary",
     (control) => void runSync(control)
   );
-  syncCard.append(syncHead, syncHint, syncButton, syncBox.root);
+  const syncActions = el("div", "sync-actions");
+  syncActions.hidden = true;
+  syncActions.append(
+    button(
+      "Ок",
+      "ms-button-secondary",
+      () => {
+        syncBox.clear();
+        syncActions.hidden = true;
+        syncButton.focus();
+      },
+      { ariaLabel: "Закрыть сообщение о синхронизации" }
+    )
+  );
+  syncCard.append(syncHead, syncHint, syncButton, syncBox.root, syncActions);
 
   async function runSync(control: HTMLButtonElement): Promise<void> {
     control.disabled = true;
+    syncActions.hidden = true;
     syncBox.set("info", "Сканируем папку Drive…", spinner("spinner spinner-inline"));
     try {
       const result = await syncDrive();
@@ -123,13 +138,14 @@ export function createAdminPanel(refresh: () => Promise<void>): HTMLElement {
         button("Повторить", "ms-button-secondary", (retry) => void runSync(retry))
       );
     } finally {
+      syncActions.hidden = false;
       control.disabled = false;
     }
   }
 
   // --- Журнал загрузок ---
   const journalCard = el("div", "admin-card journal-card");
-  const journalHead = el("div", "admin-card-head");
+  const journalHead = el("div", "admin-card-head journal-head");
   journalHead.append(el("h4", "admin-card-title", "Журнал загрузок"));
 
   const filters = el("div", "journal-filters");
@@ -216,7 +232,8 @@ export function createAdminPanel(refresh: () => Promise<void>): HTMLElement {
     }
   }
 
-  journalCard.append(journalHead, filters, journalStatus.root, journalList, pager, reloadButton);
+  journalHead.append(reloadButton);
+  journalCard.append(journalHead, filters, journalStatus.root, journalList, pager);
 
   panel.append(title, syncCard, journalCard);
   void loadJournal(reloadButton, 0);

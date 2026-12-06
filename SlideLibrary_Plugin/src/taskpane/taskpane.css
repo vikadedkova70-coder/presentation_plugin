@@ -872,6 +872,12 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .admin-status.status-box { margin-top: 10px; }
 
+.sync-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 8px;
+}
+
 .sync-summary {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -952,6 +958,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .journal-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
