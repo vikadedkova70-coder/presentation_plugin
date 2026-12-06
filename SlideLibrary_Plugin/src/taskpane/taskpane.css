@@ -482,19 +482,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .search-input { padding-left: 30px; background-image: none; }
 
 .search-actions,
-.export-actions {
+.upload-actions {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
 }
 
 .search-actions .ms-button-secondary,
-.export-actions .ms-button-primary { flex: 1 1 auto; }
+.upload-actions .ms-button-primary { flex: 1 1 auto; }
 
-.export-actions .ms-button-primary { width: auto; }
+.upload-actions .ms-button-primary { width: auto; }
 
 .search-actions button,
-.export-actions button { min-height: 34px; }
+.upload-actions button { min-height: 34px; }
 
 .card-list,
 .journal-list,
@@ -1171,7 +1171,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     .sync-summary { grid-template-columns: repeat(2, 1fr); }
     .nav-tab { font-size: 11px; }
     .card-footer { flex-wrap: wrap; }
-    .export-actions button { flex: 1 1 100%; }
+    .upload-actions button { flex: 1 1 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

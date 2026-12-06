@@ -176,6 +176,7 @@ function initForms(): void {
     .getElementById("batch-files-input")
     ?.addEventListener("change", handleBatchFilesSelected);
   document.getElementById("batch-clear-btn")?.addEventListener("click", handleClearBatchFiles);
+  document.getElementById("batch-reset-btn")?.addEventListener("click", handleResetBatchForm);
 
   renderBatchFileList();
   safePrefillTitle();
@@ -267,6 +268,12 @@ function handleClearBatchFiles(): void {
   renderBatchFileList();
 }
 
+function handleResetBatchForm(): void {
+  if (isBatchUploading) return;
+  document.querySelector<HTMLFormElement>("#batch-upload-form")?.reset();
+  handleClearBatchFiles();
+}
+
 function renderBatchFileList(): void {
   const listEl = document.getElementById("batch-file-list") as HTMLUListElement | null;
   const summaryEl = document.getElementById("batch-summary") as HTMLParagraphElement | null;
@@ -352,6 +359,8 @@ function setBatchUploadingState(uploading: boolean): void {
   }
   if (fileInput) fileInput.disabled = uploading;
   if (clearBtn) clearBtn.disabled = uploading;
+  const resetBtn = document.querySelector<HTMLButtonElement>("#batch-reset-btn");
+  if (resetBtn) resetBtn.disabled = uploading;
   if (descInput) descInput.disabled = uploading;
   if (tagsInput) tagsInput.disabled = uploading;
   // Пока идёт пакетная загрузка, навигация заблокирована и не зависит от входа.
